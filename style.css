@@ -8,7 +8,8 @@ blockquote ol {
     margin: 4px 40px;
 }
 
-.block.padded.ch_box {
+.block.padded.ch_box,
+.ch_box {
     padding: 10px !important;
 }
 

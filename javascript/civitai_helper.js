@@ -963,7 +963,11 @@ onUiLoaded(() => {
             }
             const re = new RegExp(`${tab_prefix}_(.+)_cards_html$`);
             const active_el = Array.from(currentTabContent.querySelectorAll('.extra-network-cards'))
-                .find(el => el.closest('.tabitem')?.style.display === 'block');
+                .find(el => {
+                    const panel = el.closest('.tabitem, [role="tabpanel"]');
+                    if (!panel) return false;
+                    return panel.style.display === 'block' || (panel.style.display !== 'none' && getComputedStyle(panel).display !== 'none' && el.offsetParent !== null);
+                });
             const active_match = active_el?.id?.match(re);
             if (!active_match) {
                 continue;
@@ -1006,23 +1010,40 @@ onUiLoaded(() => {
     }
 
     //add refresh button to extra network's toolbar
-    for (const prefix of tab_prefix_list) {
-        const extra_tab = getExtraTabs(prefix);
-        if (!extra_tab || !extra_tab.firstChild) {
-            continue;
+    function bindExtraTabRefreshButtons() {
+        for (const prefix of tab_prefix_list) {
+            const extra_tab = getExtraTabs(prefix);
+            if (!extra_tab) {
+                continue;
+            }
+            let headers = extra_tab.querySelectorAll(':scope > .tab-wrapper [role="tablist"] > button, :scope > .tab-nav > button');
+            if (!headers.length && extra_tab.firstChild) {
+                headers = extra_tab.firstChild.children || [];
+            }
+
+            for (const header of headers) {
+                if (header.dataset.chRefreshBound) {
+                    continue;
+                }
+                header.dataset.chRefreshBound = "1";
+                const model_type = header.textContent.trim().replace(" ", "_").toLowerCase();
+
+                let extraNetworksClick = () => {
+                    waitForExtraTabs(prefix, [model_type]);
+                    header.removeEventListener("click", extraNetworksClick);
+                };
+
+                header.addEventListener("click", extraNetworksClick);
+            }
         }
-        const headers = extra_tab.firstChild.children;
+    }
 
-        for (const header of headers) {
-            const model_type = header.textContent.trim().replace(" ", "_").toLowerCase();
-
-            let extraNetworksClick = () => {
-                waitForExtraTabs(prefix, [model_type]);
-                header.removeEventListener("click", extraNetworksClick);
-            };
-
-            header.addEventListener("click", extraNetworksClick);
-        }
+    bindExtraTabRefreshButtons();
+    if (typeof onUiTabChange === "function") {
+        onUiTabChange(() => {
+            bindExtraTabRefreshButtons();
+            update_card_for_civitai();
+        });
     }
 
     //run it once

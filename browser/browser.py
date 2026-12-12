@@ -196,7 +196,7 @@ def make_ui():
             interactive=False
         )
 
-    with gr.Box():
+    with gr.Group():
         ch_search_results_html = gr.HTML(
             value="",
             label="Search Results",
