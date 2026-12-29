@@ -233,9 +233,9 @@ def get_version_info_by_model_id(model_id: str) -> dict:
     return version_info
 
 
-def load_model_info_by_search_term(model_type, search_term):
+def load_model_info_by_search_term(model_type, search_term, *, model_path_hint=None, canonical_id_hint=None):
     """
-    get model info file's content by model type and search_term
+    Get model info file's content through the unified catalog resolution path.
     parameter: model_type, search_term
     return: model_info
     """
@@ -244,77 +244,62 @@ def load_model_info_by_search_term(model_type, search_term):
         util.printD(f"unknown model type: {model_type}")
         return None
 
-    # search_term = f"{subfolderpath}{model name}{ext}"
-    # And it always start with a / even when there is no sub folder
-    base, _ = os.path.splitext(search_term)
-    model_info_base = base.lstrip("/\\").replace("\\", os.sep).replace("/", os.sep)
+    res = model.resolve_model(
+        model_type,
+        search_term or "",
+        model_path_hint=model_path_hint,
+        canonical_id_hint=canonical_id_hint,
+        allow_filename_match=False,
+        strict_hash=False,
+        revalidate_disk=False,
+    )
+    if not res.entry:
+        util.printD(f"Can not resolve model for info lookup: {res.reason}")
+        return None
 
-    model_folders = model.get_model_folders(model_type)
-
-    found = False
-    model_info_filepath = None
-    for model_folder in model_folders:
-        model_info_filename = f"{model_info_base}{SUFFIX}{model.CIVITAI_EXT}"
-        model_info_filepath = os.path.join(model_folder, model_info_filename)
-
-        found = os.path.isfile(model_info_filepath)
-
-        if found:
-            break
-
-    if not found:
-        model_path = model.get_model_path_by_search_term(model_type, search_term)
-        if model_path:
-            candidate_info, _ = model.get_model_info_paths(model_path)
-            if os.path.isfile(candidate_info):
-                model_info_filepath = candidate_info
-                found = True
-
-    if not found:
+    model_info_filepath, _ = model.get_model_info_paths(res.entry.path)
+    if not os.path.isfile(model_info_filepath):
         util.printD(f"Can not find model info file: {model_info_filepath}")
         return None
 
     return model.load_model_info(model_info_filepath)
 
 
-def get_model_names_by_type_and_filter(model_type: str, metadata_filter: dict) -> list:
-    """
-    get model file names by model type
-    parameter: model_type - string
-    parameter: filter - dict, which kind of model you need
-    return: model name list
-    """
-
-    model_folders = model.get_model_folders(model_type)
-
-    # set metadata_filter
-    # only get models don't have a civitai info file
+def _filter_catalog_entries(model_type: str, metadata_filter: dict, *, stall_timeout: float | None = None):
     no_info_only = False
     empty_info_only = False
-
     if metadata_filter:
         no_info_only = metadata_filter.get("no_info_only", False)
         empty_info_only = metadata_filter.get("empty_info_only", False)
 
-    # get information from filter
-    # only get those model names don't have a civitai model info file
-    model_names = []
-    seen_realpaths = set()
-    for model_folder in model_folders:
-        for root, _, files in os.walk(model_folder, followlinks=True):
-            for filename in files:
-                if is_valid_file(root, filename, no_info_only, empty_info_only):
-                    item = os.path.join(root, filename)
-                    try:
-                        real = os.path.realpath(item)
-                    except OSError:
-                        real = os.path.abspath(item)
-                    if real in seen_realpaths:
-                        continue
-                    seen_realpaths.add(real)
-                    model_names.append(filename)
+    entries = model.build_catalog(model_type, stall_timeout=stall_timeout)
+    filtered = []
+    for entry in entries:
+        if is_valid_file(os.path.dirname(entry.path), entry.filename, no_info_only, empty_info_only):
+            filtered.append(entry)
+    return filtered
 
-    return model_names
+
+def get_model_names_by_type_and_filter(model_type: str, metadata_filter: dict) -> list:
+    """
+    Get disambiguated model display names by model type using bounded, cycle-safe traversal.
+    parameter: model_type - string
+    parameter: metadata_filter - dict, which kind of model you need
+    return: model name list
+    """
+    return [entry.display_name for entry in _filter_catalog_entries(model_type, metadata_filter)]
+
+
+def get_model_selector_choices(model_type: str, empty_info_only: bool) -> list[tuple[str, str]]:
+    """Return `(display_name, canonical_id)` pairs for Gradio UI dropdown selectors."""
+    entries = _filter_catalog_entries(model_type, {"empty_info_only": empty_info_only})
+    return [(entry.display_name, entry.canonical_id) for entry in entries]
+
+
+def get_initial_model_selector_choices(model_type: str) -> list[tuple[str, str]]:
+    """Return initial `(display_name, canonical_id)` pairs from in-memory core catalog with zero disk I/O."""
+    entries = model.get_in_memory_core_catalog(model_type)
+    return [(entry.display_name, entry.canonical_id) for entry in entries]
 
 
 def is_valid_file(root, filename, no_info_only, empty_info_only):
@@ -747,33 +732,37 @@ def check_models_new_version_by_model_types(model_types: list, delay: float = 0.
         if model_type not in mts:
             continue
 
-        for model_folder in model.get_model_folders(model_type, include_lycoris=False):
+        model_folders = model.get_model_folders(model_type, include_lycoris=False)
+        for model_folder, files in util.scan_folders_safe(
+            model_folders,
+            scope=f"ch_newver_{model_type}",
+            allowed_extensions=model.EXTS,
+            follow_symlinks=True,
+            prune_others=True,
+        ):
             util.printD(f"Scanning path: {model_folder}")
-            for root, _, files in os.walk(model_folder, followlinks=True):
-                for filename in files:
-                    item = os.path.join(root, filename)
-                    try:
-                        real = os.path.realpath(item)
-                    except OSError:
-                        real = os.path.abspath(item)
-                    if real in seen_realpaths:
-                        continue
-                    seen_realpaths.add(real)
+            for item in files:
+                real = util.canonical_file_path(item)
+                if real in seen_realpaths:
+                    continue
+                seen_realpaths.add(real)
 
-                    version = check_single_model_new_version(root, filename, model_type, delay)
+                root = os.path.dirname(item)
+                filename = os.path.basename(item)
+                version = check_single_model_new_version(root, filename, model_type, delay)
 
-                    if not version:
-                        continue
+                if not version:
+                    continue
 
-                    # model_path, model_id, model_name, version_id, new_version_name, description, downloadUrl, img_url = version
-                    version_id = version[3]
+                # model_path, model_id, model_name, version_id, new_version_name, description, downloadUrl, img_url = version
+                version_id = version[3]
 
-                    if version_id in new_version_ids:
-                        continue
+                if version_id in new_version_ids:
+                    continue
 
-                    # add to list
-                    new_versions.append(version)
-                    new_version_ids.append(version_id)
+                # add to list
+                new_versions.append(version)
+                new_version_ids.append(version_id)
 
     return new_versions
 

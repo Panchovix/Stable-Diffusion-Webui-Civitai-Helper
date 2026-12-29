@@ -4,6 +4,7 @@ browser.py - Civitai Browser for Civitai Helper
 
 import os
 from string import Template
+import urllib.parse
 import gradio as gr
 from ch_lib import util
 from ch_lib import civitai
@@ -30,6 +31,27 @@ def make_ui():
         "pages": []
     })
 
+    def _btn_update(btn, interactive):
+        if util.GRADIO_FALLBACK:
+            return btn.update(interactive=interactive)
+        return gr.Button(interactive=interactive)
+
+    def _normalize_state(raw_state):
+        if not isinstance(raw_state, dict):
+            return {"current_page": 0, "pages": []}
+        pages = raw_state.get("pages")
+        if not isinstance(pages, list):
+            pages = []
+        else:
+            pages = list(pages)
+        try:
+            current_page = int(raw_state.get("current_page", 0) or 0)
+        except (TypeError, ValueError):
+            current_page = 0
+        if current_page < 0:
+            current_page = 0
+        return {"current_page": current_page, "pages": pages}
+
     def perform_search(
         state,
         query,
@@ -41,73 +63,92 @@ def make_ui():
         allow_nsfw,
         evt: gr.EventData
     ):
+        prev_state = _normalize_state(state)
+        target = getattr(evt, "target", None)
+        is_nav = target in (ch_prev_btn, ch_next_btn)
 
-        search = {}
-
-        target = evt.target
-
-        url = ""
-
-        if target in [ch_prev_btn, ch_next_btn]:
-            if target == ch_prev_btn:
-                state["current_page"] = state["current_page"] - 1
-
-            if target == ch_next_btn:
-                state["current_page"] = state["current_page"] + 1
-
-            url = state["pages"][state["current_page"]]
-
-        if not url:
-            search["query"] = query
-            search["tag"] = tag
-            search["period"] = age
-            search["sort"] = sort
-            search["baseModels"] = base_models
-            search["types"] = types
-            search["nsfw"] = "true" if allow_nsfw else "false"
-
+        if is_nav:
+            next_state = {
+                "current_page": prev_state["current_page"] + (-1 if target == ch_prev_btn else 1),
+                "pages": list(prev_state["pages"]),
+            }
+            if (
+                next_state["current_page"] < 0
+                or next_state["current_page"] >= len(next_state["pages"])
+                or not next_state["pages"][next_state["current_page"]]
+            ):
+                can_prev = prev_state["current_page"] > 0
+                can_next = (
+                    prev_state["current_page"] + 1 < len(prev_state["pages"])
+                    and bool(prev_state["pages"][prev_state["current_page"] + 1])
+                )
+                return [
+                    prev_state,
+                    "No additional pages available.",
+                    _btn_update(ch_prev_btn, can_prev),
+                    _btn_update(ch_next_btn, can_next),
+                ]
+            url = next_state["pages"][next_state["current_page"]]
+            fallback_state = prev_state
+        else:
+            search = {
+                "query": query,
+                "tag": tag,
+                "period": age,
+                "sort": sort,
+                "baseModels": base_models,
+                "types": types,
+                "nsfw": "true" if allow_nsfw else "false",
+            }
             params = make_params(search)
-
             url = f"{civitai.URLS['query']}{params}"
-
-        if len(state["pages"]) == 0:
-            state["pages"].append(url)
+            # Reset page index and cursor history on every new search
+            next_state = {
+                "current_page": 0,
+                "pages": [url],
+            }
+            fallback_state = {"current_page": 0, "pages": []}
 
         util.printD(f"Loading data from API request: {url}")
 
-        json = civitai.civitai_get(url)
+        response_json = civitai.civitai_get(url)
 
-        if not json:
+        if not response_json or not isinstance(response_json, dict) or "items" not in response_json:
+            can_prev = fallback_state["current_page"] > 0
+            can_next = (
+                fallback_state["current_page"] + 1 < len(fallback_state["pages"])
+                and bool(fallback_state["pages"][fallback_state["current_page"] + 1])
+            )
             return [
-                {},
-                "Civitai did not provide a useable response."
+                fallback_state,
+                "Civitai did not provide a useable response.",
+                _btn_update(ch_prev_btn, can_prev),
+                _btn_update(ch_next_btn, can_next),
             ]
 
-        content = parse_civitai_response(json)
+        content = parse_civitai_response(response_json)
 
         meta = content.get("meta", {})
         next_page = meta.get("next_page", None)
 
-        if not next_page in state:
-            state["pages"].append(next_page)
+        next_idx = next_state["current_page"] + 1
+        if next_page:
+            if next_idx < len(next_state["pages"]):
+                next_state["pages"][next_idx] = next_page
+            elif next_page not in next_state["pages"]:
+                next_state["pages"].append(next_page)
+        else:
+            del next_state["pages"][next_idx:]
 
         cards = make_cards(content["models"])
 
         container = quick_template_from_file("container.html")
 
-        if util.GRADIO_FALLBACK:
-            return [
-                state,
-                container.safe_substitute({"cards": "".join(cards)}),
-                ch_prev_btn.update(interactive=state["current_page"] > 0),  # Enable/disable buttons
-                ch_next_btn.update(interactive=next_page is not None)
-            ]
-
         return [
-            state,
+            next_state,
             container.safe_substitute({"cards": "".join(cards)}),
-            gr.Button(interactive=state["current_page"] > 0),  # Enable/disable buttons
-            gr.Button(interactive=next_page is not None)
+            _btn_update(ch_prev_btn, next_state["current_page"] > 0),
+            _btn_update(ch_next_btn, next_page is not None),
         ]
 
     with gr.Row():
@@ -239,28 +280,33 @@ def make_ui():
     )
 
 def array_frags(name, vals, frags):
-    if len(vals) == 0:
+    if not vals:
         return frags
 
+    if isinstance(vals, str):
+        vals = [vals]
+
     for val in vals:
-        frags.append(f"{name}={val}")
+        if val is None or val == "":
+            continue
+        frags.append((name, str(val)))
 
     return frags
 
 
 def make_params(params):
-    frags = []
+    pairs = []
     for key, val in params.items():
-        if not val or val == "":
+        if val is None or val == "":
             continue
 
-        if key in ["types", "baseModels"]:
-            frags = array_frags(key, val, frags)
+        if key in ["types", "baseModels"] or isinstance(val, (list, tuple, set)):
+            pairs = array_frags(key, val, pairs)
             continue
 
-        frags.append(f"{key}={val}")
+        pairs.append((key, str(val)))
 
-    return '&'.join(frags)
+    return urllib.parse.urlencode(pairs)
 
 
 def parse_model(model):

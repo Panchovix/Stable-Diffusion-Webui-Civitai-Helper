@@ -73,7 +73,7 @@ def scan_single_model(filepath, model_type, refetch_old, organize_models, delay)
 
         # get model's sha256
         result = None
-        for result in util.gen_file_sha256(filepath, use_addnet_hash=use_auto_v3):
+        for result in util.gen_file_sha256(filepath, model_type=model_type, use_addnet_hash=use_auto_v3):
             if isinstance(result, tuple):
                 yield result
 
@@ -87,6 +87,7 @@ def scan_single_model(filepath, model_type, refetch_old, organize_models, delay)
             yield output
             time.sleep(delay)
             yield False
+            return
 
         civitai_hash = sha256_hash
         if use_auto_v3:
@@ -150,26 +151,22 @@ def scan_model(scan_model_types, refetch_old, organize_models=False, progress=gr
         if model_type not in model_types:
             continue
 
-        for model_folder in model.get_model_folders(model_type, include_lycoris=False):
+        model_folders = model.get_model_folders(model_type, include_lycoris=False)
+        for model_folder, files in util.scan_folders_safe(
+            model_folders,
+            scope=f"ch_scan_{model_type}",
+            allowed_extensions=model.EXTS,
+            follow_symlinks=True,
+            prune_others=True,
+        ):
             util.printD(f"Scanning path: {model_folder}")
-            for root, _, files in os.walk(model_folder, followlinks=True):
-                for filename in files:
+            for filepath in files:
+                real = util.canonical_file_path(filepath)
+                if real in seen_realpaths:
+                    continue
+                seen_realpaths.add(real)
 
-                    # check ext
-                    filepath = os.path.join(root, filename)
-                    _, ext = os.path.splitext(filepath)
-                    if ext.lower() not in model.EXTS:
-                        continue
-
-                    try:
-                        real = os.path.realpath(filepath)
-                    except OSError:
-                        real = os.path.abspath(filepath)
-                    if real in seen_realpaths:
-                        continue
-                    seen_realpaths.add(real)
-
-                    models.append((filepath, model_type))
+                models.append((filepath, model_type))
 
     count = [0, 0]
     total = len(models)

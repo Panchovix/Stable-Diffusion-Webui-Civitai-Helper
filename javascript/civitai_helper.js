@@ -196,7 +196,7 @@ window.ch_apply_prompt_payload = function(payload) {
 
 
 //button's click function
-window.open_model_url = async function(e, model_type, search_term) {
+window.open_model_url = async function(e, model_type, search_term, model_path = "") {
     console.log("start open_model_url");
 
     // stop parent event
@@ -217,6 +217,9 @@ window.open_model_url = async function(e, model_type, search_term) {
         prompt: "",
         neg_prompt: "",
     };
+    if (model_path) {
+        msg.model_path = model_path;
+    }
 
     // fill to msg box
     send_ch_py_msg(msg);
@@ -243,7 +246,7 @@ window.open_model_url = async function(e, model_type, search_term) {
 };
 
 
-window.add_trigger_words = function(e, model_type, search_term) {
+window.add_trigger_words = function(e, model_type, search_term, model_path = "") {
     console.log("start add_trigger_words");
 
     // stop parent event
@@ -270,6 +273,9 @@ window.add_trigger_words = function(e, model_type, search_term) {
         neg_prompt: "",
         active_tab: getActiveTabType(),
     };
+    if (model_path) {
+        msg.model_path = model_path;
+    }
 
     // fill to msg box
     send_ch_py_msg(msg);
@@ -281,7 +287,7 @@ window.add_trigger_words = function(e, model_type, search_term) {
 };
 
 
-window.use_preview_prompt = function(e, model_type, search_term) {
+window.use_preview_prompt = function(e, model_type, search_term, model_path = "") {
     console.log("start use_preview_prompt");
 
     // stop parent event
@@ -309,6 +315,9 @@ window.use_preview_prompt = function(e, model_type, search_term) {
         neg_prompt: neg_prompt ? neg_prompt.value : "",
         active_tab: getActiveTabType(),
     };
+    if (model_path) {
+        msg.model_path = model_path;
+    }
 
     // fill to msg box
     send_ch_py_msg(msg);
@@ -331,23 +340,26 @@ window.remove_dup_card = async function(e, model_type, search_term) {
     if (success === true) {
         let parent = el.parentElement;
 
-        let sha256 = search_term.split(" ").pop().toUpperCase();
+        let sha256 = search_term.trim().split(/\s+/).pop().toUpperCase();
         let row_id = `ch_${sha256}`;
         let cards_id = `${row_id}_cards`;
 
         let cards = document.getElementById(cards_id);
+        if (cards && parent) {
+            cards.removeChild(parent);
 
-        cards.removeChild(parent);
-
-        if (cards.children.length < 2) {
-            let row = document.getElementById(row_id);
-            row.parentElement.removeChild(row);
+            if (cards.children.length < 2) {
+                let row = document.getElementById(row_id);
+                if (row && row.parentElement) {
+                    row.parentElement.removeChild(row);
+                }
+            }
         }
     }
 };
 
 
-window.remove_card = async function(e, model_type, search_term) {
+window.remove_card = async function(e, model_type, search_term, model_path = "") {
     console.log("start remove_card");
 
     // stop parent event
@@ -362,7 +374,8 @@ window.remove_card = async function(e, model_type, search_term) {
     }
 
     // must confirm before removing
-    let rm_confirm = "\nConfirm to remove this model and all related files. This process is irreversible.";
+    const target_label = model_path || search_term;
+    let rm_confirm = `\nConfirm to remove this model and all related files. This process is irreversible.\n\n${target_label}`;
     if (!confirm(rm_confirm)) {
         return status;
     }
@@ -373,6 +386,9 @@ window.remove_card = async function(e, model_type, search_term) {
         model_type: model_type,
         search_term: search_term,
     };
+    if (model_path) {
+        msg.model_path = model_path;
+    }
 
     // fill to msg box
     send_ch_py_msg(msg);
@@ -392,14 +408,7 @@ window.remove_card = async function(e, model_type, search_term) {
     console.log("new_py_msg:");
     console.log(new_py_msg);
 
-    //check msg
-    let result = "Done";
-    //check msg
-    if (new_py_msg) {
-        result = new_py_msg;
-    }
-
-    if (result == "Done") {
+    if (new_py_msg === "Done") {
         status = true;
         refresh_cards_list(model_type);
     }
@@ -410,7 +419,7 @@ window.remove_card = async function(e, model_type, search_term) {
 };
 
 
-window.rename_card = async function(e, model_type, search_term, model_name) {
+window.rename_card = async function(e, model_type, search_term, model_name, model_path = "") {
     console.log("start rename_card");
 
     // stop parent event
@@ -422,8 +431,9 @@ window.rename_card = async function(e, model_type, search_term, model_name) {
         return;
     }
 
-    // must confirm before removing
-    let rename_prompt = "\nRename this model to:";
+    // must confirm before renaming
+    const target_label = model_path || search_term;
+    let rename_prompt = `\nRename this model to:\n(${target_label})`;
     let new_name = prompt(rename_prompt, model_name);
     if (!new_name) {
         return;
@@ -436,6 +446,9 @@ window.rename_card = async function(e, model_type, search_term, model_name) {
         search_term: search_term,
         new_name: new_name,
     };
+    if (model_path) {
+        msg.model_path = model_path;
+    }
 
     // fill to msg box
     send_ch_py_msg(msg);
@@ -455,14 +468,7 @@ window.rename_card = async function(e, model_type, search_term, model_name) {
     console.log("new_py_msg:");
     console.log(new_py_msg);
 
-    //check msg
-    let result = "Done";
-    //check msg
-    if (new_py_msg) {
-        result = new_py_msg;
-    }
-
-    if (result == "Done") {
+    if (new_py_msg === "Done") {
         refresh_cards_list(model_type);
     }
 
@@ -854,48 +860,62 @@ function processSingleCard(active_tab_type, active_extra_tab_type, card) {
     ul_node = nodes.parent;
 
     // search_term node
-    // search_term: /[subfolder path]/[model name].[ext] [hash]
-    // get search_term
+    // Preserve root folder prefix from search_terms_from_path and keep only path + optional hex hash,
+    // ignoring family/tag nodes (such as Anima) regardless of ordering.
     let search_term_nodes = card.querySelectorAll(".actions .additional .search_term, .actions .additional .search_terms");
-    if (!search_term_nodes) {
-        console.log("can not find search_term node for cards in " + active_tab_type + "_" + active_extra_tab_type + "_cards");
+    if (!search_term_nodes || !search_term_nodes.length) {
+        console.log("can not find search_term node for card");
         return;
     }
 
-    if (search_term_nodes.length > 1) {
-        let search_terms = [];
-        for (let search_term_node of search_term_nodes) {
-            search_terms.push(search_term_node.textContent);
-        }
-
-        let model_path = search_terms.join(" ");
-        let separator = model_path.match(/[\/\\]/)[0];
-        model_path = model_path.split(separator).slice(1).join(separator);
-
-        search_term = model_path;
-    } else {
-        let search_term_node = search_term_nodes[0];
-        search_term = search_term_node.textContent;
-
-        // for whatever reason, sometimes search_terms will not include hashes.
-        if (search_term_node.classList.contains("search_terms")) {
-            let separator = search_term.match(/[\/\\]/)[0];
-            search_term = search_term.split(separator).slice(1).join(
-                separator === "\\" ? "\\\\" : "/"
-            );
+    const hexHashRe = /^[0-9a-fA-F]{8,64}$/;
+    const extPathRe = /\.(?:bin|pt|safetensors|sft|ckpt|gguf|zip)(?:\s+[0-9a-fA-F]{8,64})?$/i;
+    let raw_terms = [];
+    for (let search_term_node of search_term_nodes) {
+        let txt = (search_term_node.textContent || "").trim();
+        if (txt) {
+            raw_terms.push(txt);
         }
     }
 
-    search_term = search_term.replaceAll("\\", "\\\\").replace("'", "\\'");
+    let path_term = "";
+    let hash_term = "";
+    for (let term of raw_terms) {
+        if (!hash_term && hexHashRe.test(term)) {
+            hash_term = term;
+            continue;
+        }
+        if (!path_term && (term.includes("/") || term.includes("\\") || extPathRe.test(term))) {
+            path_term = term;
+            continue;
+        }
+    }
+    if (!path_term && raw_terms.length > 0) {
+        path_term = raw_terms.find(t => !hexHashRe.test(t)) || raw_terms[0];
+    }
+    if (path_term) {
+        search_term = hash_term ? `${path_term} ${hash_term}` : path_term;
+    }
+
+    search_term = search_term.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
 
     if (!search_term) {
         console.log("search_term is empty for cards in " + active_tab_type + "_" + active_extra_tab_type + "_cards");
         return;
     }
 
+    let card_path = "";
+    if (typeof card.querySelector === "function") {
+        const copy_btn = card.querySelector(".copy-path-button");
+        if (copy_btn && typeof copy_btn.getAttribute === "function") {
+            card_path = (copy_btn.getAttribute("data-clipboard-text") || "").trim();
+        }
+    }
+    const escaped_card_path = card_path.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
+
     let page = active_tab_type;
     let type = getLongModelTypeFromShort(model_type);
-    let name = card.dataset.name.replace("'", "\\'");
+    let name = (card.dataset.name || "").replaceAll("\\", "\\\\").replaceAll("'", "\\'");
 
     const children = nodes.children;
     for (const key in children) {
@@ -905,10 +925,10 @@ function processSingleCard(active_tab_type, active_extra_tab_type, card) {
             continue;
         }
         if (child.func == "rename_card") {
-            child.el.setAttribute("onclick", `${child.func}(event, '${model_type}', '${search_term}', '${name}')`);
+            child.el.setAttribute("onclick", `${child.func}(event, '${model_type}', '${search_term}', '${name}', '${escaped_card_path}')`);
             continue;
         }
-        child.el.setAttribute("onclick", `${child.func}(event, '${model_type}', '${search_term}')`);
+        child.el.setAttribute("onclick", `${child.func}(event, '${model_type}', '${search_term}', '${escaped_card_path}')`);
     }
 
     additional_node.appendChild(ul_node);

@@ -30,8 +30,15 @@ def open_model_url(msg):
 
     model_type = result["model_type"]
     search_term = result["search_term"]
+    model_path_hint = result.get("model_path")
+    canonical_id_hint = result.get("canonical_id")
 
-    model_info = civitai.load_model_info_by_search_term(model_type, search_term)
+    model_info = civitai.load_model_info_by_search_term(
+        model_type,
+        search_term,
+        model_path_hint=model_path_hint,
+        canonical_id_hint=canonical_id_hint,
+    )
     if not model_info:
         util.printD(f"Failed to get model info for {model_type} {search_term}")
         return ""
@@ -80,10 +87,17 @@ def add_trigger_words(msg):
 
     model_type = result["model_type"]
     search_term = result["search_term"]
+    model_path_hint = result.get("model_path")
+    canonical_id_hint = result.get("canonical_id")
     prompt = result["prompt"]
     active_tab = result.get("active_tab")
 
-    model_info = civitai.load_model_info_by_search_term(model_type, search_term)
+    model_info = civitai.load_model_info_by_search_term(
+        model_type,
+        search_term,
+        model_path_hint=model_path_hint,
+        canonical_id_hint=canonical_id_hint,
+    )
     if not model_info:
         util.printD(f"Failed to get model info for {model_type} {search_term}")
         return [gr.update(), gr.update(), ""]
@@ -136,9 +150,16 @@ def use_preview_image_prompt(msg):
 
     model_type = result["model_type"]
     search_term = result["search_term"]
+    model_path_hint = result.get("model_path")
+    canonical_id_hint = result.get("canonical_id")
     active_tab = result.get("active_tab")
 
-    model_info = civitai.load_model_info_by_search_term(model_type, search_term)
+    model_info = civitai.load_model_info_by_search_term(
+        model_type,
+        search_term,
+        model_path_hint=model_path_hint,
+        canonical_id_hint=canonical_id_hint,
+    )
     if not model_info:
         util.printD(f"Failed to get model info for {model_type} {search_term}")
         return [gr.update(), gr.update(), gr.update(), gr.update(), ""]
@@ -279,45 +300,67 @@ def dl_model_new_version(msg):
     yield output
 
 
-def get_model_path_from_js_msg(result):
+def resolve_entry_from_js_msg(result, *, destructive: bool = True):
     """
-    Gets a model path based on the webui js_msg.
-
-    return: model_path
+    Resolve and revalidate a model entry from a JS message through the unified catalog path.
+    For destructive operations (`rename_card`, `remove_card`), enforces strict canonical/hash/root
+    revalidation and never uses basename fallback.
     """
     if not result:
-        output = "Parsing js ms failed"
+        output = "Parsing js msg failed"
         util.error(output)
         util.printD(output)
-        return None
+        return None, output
 
-    model_type = result["model_type"]
-    search_term = result["search_term"]
+    model_type = result.get("model_type")
+    search_term = result.get("search_term", "")
+    model_path_hint = result.get("model_path")
+    canonical_id_hint = result.get("canonical_id")
+    expected_hash = result.get("expected_hash")
 
-    model_path = model.get_model_path_by_search_term(model_type, search_term)
-    if not model_path:
-        output = f"Fail to get model for {model_type} {search_term}"
+    res = model.resolve_model(
+        model_type,
+        search_term,
+        model_path_hint=model_path_hint,
+        canonical_id_hint=canonical_id_hint,
+        expected_hash=expected_hash,
+        allow_filename_match=False,
+        strict_hash=destructive,
+        revalidate_disk=destructive,
+    )
+    if not res.entry:
+        output = f"Cancelled ({res.status}): {res.reason or f'Could not resolve {model_type} {search_term}'}"
         util.error(output)
         util.printD(output)
-        return None
+        return None, output
 
-    if not os.path.isfile(model_path):
-        output = f"Model {model_type} {search_term} does not exist, no need to remove"
+    if not os.path.isfile(res.entry.path):
+        output = f"Cancelled (missing): Model {res.entry.path} no longer exists on disk"
         util.error(output)
         util.printD(output)
-        return None
+        return None, output
 
-    return model_path
+    return res.entry, ""
+
+
+def get_model_path_from_js_msg(result, *, destructive: bool = True):
+    """
+    Gets a strictly validated model path based on the webui js_msg.
+
+    return: model_path or None
+    """
+    entry, _err = resolve_entry_from_js_msg(result, destructive=destructive)
+    return entry.path if entry else None
 
 
 def make_new_filename(candidate_file, model_name, new_name):
     """
-    Substitutes and old model name for a new model name.
+    Substitutes an old model name for a new model name.
     return: new_path:str or None
     """
     path, filename = os.path.split(candidate_file)
 
-    if filename.index(model_name) != 0:
+    if not filename.startswith(model_name):
         output = util.indented_msg(f"""
             Could not find model_name in candidate file
             {model_name=}
@@ -339,30 +382,62 @@ def make_new_filename(candidate_file, model_name, new_name):
 def rename_model_by_path(msg):
     """
     Rename a model file and all related ch_helper/
-    preview image files.
+    preview image files after strict canonical/root/hash revalidation.
     """
     util.printD("Start rename_model_by_path")
 
-    output = ""
     result = msg_handler.parse_js_msg(msg)
+    entry, err = resolve_entry_from_js_msg(result, destructive=True)
+    if entry is None:
+        return err or "Could not rename model."
 
-    model_path = get_model_path_from_js_msg(result)
+    model_path = entry.path
+    model_name = Path(model_path).stem
+    raw_new_name = (result.get("new_name") or "").strip()
+    new_name = util.bash_filename(raw_new_name).strip()
 
-    if model_path is None:
-        output = "Could not rename model."
+    if not new_name or new_name in (".", "..") or "/" in new_name or "\\" in new_name:
+        output = f"Cancelled (invalid_name): Invalid new model name '{raw_new_name}'."
+        util.error(output)
+        util.printD(output)
         return output
 
-    # all files need to be renamed
-    model_files = model.get_model_files_from_model_path(model_path)
-    model_name = Path(model_path).stem
-    new_name = util.bash_filename(result["new_name"])
+    if new_name == model_name:
+        output = f"Cancelled (unchanged): New name matches current name '{model_name}'."
+        util.error(output)
+        util.printD(output)
+        return output
 
-    renamed = []
+    # Pre-plan and validate every rename target before modifying disk
+    model_files = model.get_model_files_from_model_path(model_path)
+    planned = []
     for candidate_file in model_files:
         new_path = make_new_filename(candidate_file, model_name, new_name)
         if new_path is None:
             continue
+        if os.path.exists(new_path):
+            output = f"Cancelled (target_exists): Destination already exists: {new_path}"
+            util.error(output)
+            util.printD(output)
+            return output
+        planned.append((candidate_file, new_path))
 
+    if not planned:
+        output = "Cancelled: No valid files to rename."
+        util.error(output)
+        util.printD(output)
+        return output
+
+    # Final canonical identity confirmation immediately prior to disk mutation
+    live_canon = util.canonical_file_path(model_path)
+    if live_canon != entry.canonical_path or util.make_canonical_id(live_canon, is_canonical=True) != entry.canonical_id:
+        output = f"Cancelled (identity_changed): File identity changed before rename for {model_path}"
+        util.error(output)
+        util.printD(output)
+        return output
+
+    renamed = []
+    for candidate_file, new_path in planned:
         renamed.append(f"* {candidate_file} to {new_path}")
         util.printD(f"Renaming file {candidate_file} to {new_path}")
         os.rename(candidate_file, new_path)
@@ -372,26 +447,31 @@ def rename_model_by_path(msg):
     util.info(status)
 
     util.printD("End rename_model_by_path")
-    return output
+    return "Done"
 
 
 def remove_model_by_path(msg):
     """
     Remove a model file and all related ch_helper/
-    preview image files.
+    preview image files after strict canonical/root/hash revalidation.
     """
-    output = ""
     util.printD("Start remove_model_by_path")
 
     result = msg_handler.parse_js_msg(msg)
+    entry, err = resolve_entry_from_js_msg(result, destructive=True)
+    if entry is None:
+        return err or "Could not remove model."
 
-    model_path = get_model_path_from_js_msg(result)
+    model_path = entry.path
 
-    if model_path is None:
-        output = "Could not remove model."
+    # Final canonical identity confirmation immediately prior to disk mutation
+    live_canon = util.canonical_file_path(model_path)
+    if live_canon != entry.canonical_path or util.make_canonical_id(live_canon, is_canonical=True) != entry.canonical_id:
+        output = f"Cancelled (identity_changed): File identity changed before removal for {model_path}"
+        util.error(output)
+        util.printD(output)
         return output
 
-    # all files need to be renamed
     model_files = model.get_model_files_from_model_path(model_path)
 
     removed = []
@@ -405,4 +485,4 @@ def remove_model_by_path(msg):
     util.info(status)
 
     util.printD("End remove_model_by_path")
-    return output
+    return "Done"

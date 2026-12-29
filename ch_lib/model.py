@@ -11,6 +11,7 @@ import piexif
 import piexif.helper
 from modules import shared
 from modules import paths_internal
+from . import catalog
 from . import civitai
 from . import downloader
 from . import util
@@ -20,7 +21,7 @@ from . import util
 ROOT_PATH = paths_internal.data_path
 MODELS_PATH = getattr(paths_internal, "models_path", None) or os.path.join(ROOT_PATH, "models")
 
-EXTS = (".bin", ".pt", ".safetensors", ".ckpt", ".gguf", ".zip")
+EXTS = (".bin", ".pt", ".safetensors", ".sft", ".ckpt", ".gguf", ".zip")
 CIVITAI_EXT = ".info"
 SDWEBUI_EXT = ".json"
 
@@ -69,7 +70,15 @@ def _iter_raw_dirs(raw):
 
 
 def _first_existing_dir(raw):
+    model_dirs = _get_model_dirs_module()
     for candidate in _iter_raw_dirs(raw):
+        if model_dirs is not None and hasattr(model_dirs, "probe_path"):
+            try:
+                if model_dirs.probe_path(candidate, check_write=False).ok:
+                    return candidate
+                continue
+            except Exception:
+                pass
         if os.path.isdir(candidate):
             return candidate
     return None
@@ -694,42 +703,23 @@ def get_model_files_from_model_path(model_path):
     return [path for path in paths if os.path.isfile(path)]
 
 
-def get_model_names_by_type(model_type:str) -> list:
+build_catalog = catalog.build_catalog
+get_in_memory_core_catalog = catalog.get_in_memory_core_catalog
+resolve_model = catalog.resolve_model
+make_canonical_id = util.make_canonical_id
+
+
+def get_model_names_by_type(model_type: str) -> list:
     """
-    get model file names by model type
+    Get disambiguated model display names by model type using the unified catalog.
     parameter: model_type - string
     return: model name list
     """
-
-    model_folders = get_model_folders(model_type)
-
-    # get information from filter
-    # only get those model names don't have a civitai model info file
-    model_names = []
-    seen_realpaths = set()
-    for model_folder in model_folders:
-        for root, _, files in os.walk(model_folder, followlinks=True):
-            for filename in files:
-                item = os.path.join(root, filename)
-                # check extension
-                _, ext = os.path.splitext(item)
-                if ext.lower() in EXTS:
-                    try:
-                        real = os.path.realpath(item)
-                    except OSError:
-                        real = os.path.abspath(item)
-                    if real in seen_realpaths:
-                        continue
-                    seen_realpaths.add(real)
-                    # find a model
-                    model_names.append(filename)
-
-    return model_names
+    return [entry.display_name for entry in catalog.build_catalog(model_type)]
 
 
-# return 2 values: (model_root, model_path)
-def get_model_path_by_type_and_name(model_type:str, model_name:str) -> str:
-    """ return: model_path:str matching model_name and model_type """
+def get_model_path_by_type_and_name(model_type: str, model_name: str) -> str:
+    """ return: model_path:str matching model_name/canonical_id and model_type (None if ambiguous or missing) """
     util.printD("Run get_model_path_by_type_and_name")
     if not model_name:
         util.printD("model name can not be empty")
@@ -739,87 +729,75 @@ def get_model_path_by_type_and_name(model_type:str, model_name:str) -> str:
         util.printD(f"unknown model_type: {model_type}")
         return None
 
-    model_folders = get_model_folders(model_type)
-    if not model_folders:
-        util.printD(f"no existing folders for model_type: {model_type}")
-        return None
-
-    # model could be in subfolder, need to walk.
-    model_path = util.find_file_in_folders(model_folders, model_name)
+    res = catalog.resolve_model(
+        model_type,
+        model_name,
+        allow_filename_match=True,
+        strict_hash=False,
+        revalidate_disk=False,
+    )
+    model_path = res.entry.path if res.entry else None
 
     msg = util.indented_msg(f"""
         Got following info:
         {model_path=}
+        status={res.status}
     """)
     util.printD(msg)
+    if res.reason:
+        util.printD(res.reason)
 
-    # May return `None`
     return model_path
 
 
-# get model path by model type and search_term
-# parameter: model_type, search_term
-# return: model_path
-def get_model_path_by_search_term(model_type, search_term):
+def get_model_path_by_search_term(
+    model_type,
+    search_term,
+    *,
+    model_path_hint=None,
+    canonical_id_hint=None,
+    expected_hash=None,
+    strict_hash=False,
+    revalidate_disk=False,
+):
     """
-    Gets a model path based on the webui search term.
-
-    return: model_path
+    Resolve a model path through the unified catalog resolution path.
+    Never uses basename fallback; cancels on ambiguity, disconnected root, or hash mismatch.
     """
     util.printD(f"Search model of {search_term} in {model_type}")
     if folders.get(model_type, None) is None:
-        util.printD("Unknown model type: " + model_type)
+        util.printD("Unknown model type: " + str(model_type))
         return None
 
-    if not search_term:
+    if not search_term and not model_path_hint and not canonical_id_hint:
         return None
 
-    # for lora: search_term = subfolderpath + model name + ext + " " + hash.
-    #   And it always start with a / even there is no sub folder
-    # for ckp: search_term = subfolderpath + model name + ext + " " + hash
-    # for ti: search_term = subfolderpath + model name + ext + " " + hash
-    # for hyper: search_term = subfolderpath + model name
+    res = catalog.resolve_model(
+        model_type,
+        search_term or "",
+        model_path_hint=model_path_hint,
+        canonical_id_hint=canonical_id_hint,
+        expected_hash=expected_hash,
+        allow_filename_match=False,
+        strict_hash=strict_hash,
+        revalidate_disk=revalidate_disk,
+    )
 
-    parts = search_term.split()
-    if len(parts) > 1 and re.fullmatch(r"[0-9a-fA-F]{8,64}", parts[-1]):
-        model_hash = parts[-1]
-        model_sub_path = search_term[:-(len(model_hash) + 1)]
-    else:
-        model_sub_path = search_term
-
-    if model_type == "hyper":
-        model_sub_path = f"{search_term}.pt"
-
-    model_sub_path = model_sub_path.lstrip("/\\")
-    normalized_sub_path = model_sub_path.replace("\\", os.sep).replace("/", os.sep)
-
-    model_folders = get_model_folders(model_type)
-
-    model_folder = None
-    model_path = None
-    for folder in model_folders:
-        model_folder = folder
-        candidate = os.path.join(model_folder, normalized_sub_path)
-
-        if os.path.isfile(candidate):
-            model_path = candidate
-            break
-
-    if not model_path and model_folders and normalized_sub_path:
-        fallback_name = os.path.basename(normalized_sub_path)
-        if fallback_name:
-            model_path = util.find_file_in_folders(model_folders, fallback_name)
+    model_folder = res.entry.root if res.entry else None
+    model_sub_path = res.entry.relpath if res.entry else None
+    model_path = res.entry.path if res.entry else None
 
     msg = util.indented_msg(f"""
         Got following info:
         {model_folder=}
         {model_sub_path=}
         {model_path=}
+        status={res.status}
     """)
     util.printD(msg)
 
     if not model_path or not os.path.isfile(model_path):
-        util.printD(f"Can not find model file: {model_path}")
+        util.printD(f"Can not find model file: {model_path} ({res.reason})")
         return None
 
     return model_path
@@ -1005,12 +983,17 @@ def scan_civitai_info_image_meta():
         all_dirs.extend(get_model_folders(model_type, include_lycoris=False))
     directories = _dedupe_existing_dirs(all_dirs)
     util.printD(f"{directories=}")
-    for directory in directories:
-        for root, _, files in os.walk(directory):
-            for filename in files:
-                if filename.endswith('.civitai.info'):
-                    update_civitai_info_image_meta(os.path.join(root, filename))
-                    count = count + 1
+    for _origin, files in util.scan_folders_safe(
+        directories,
+        scope="ch_civitai_info_meta",
+        allowed_extensions=[CIVITAI_EXT],
+        follow_symlinks=False,
+        prune_others=False,
+    ):
+        for filepath in files:
+            if filepath.endswith('.civitai.info'):
+                update_civitai_info_image_meta(filepath)
+                count = count + 1
 
     output = f"Done. Scanned {count} files."
     util.printD(output)

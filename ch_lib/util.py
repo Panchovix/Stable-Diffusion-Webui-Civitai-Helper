@@ -5,13 +5,13 @@ from __future__ import annotations
 import os
 import io
 import re
+import stat
 import hashlib
 import textwrap
 import time
 import gradio as gr
 from modules import shared
 from modules.shared import opts
-from modules import hashes
 from packaging.version import parse as parse_version
 
 try:
@@ -142,11 +142,32 @@ def dedent(text:str) -> str:
     return textwrap.dedent(text)
 
 
-def get_name(model_path:str, model_type:str) -> str:
-    """ return: {model_type}/{model_name} """
+def canonical_file_path(path: str) -> str:
+    """Return a normalized canonical realpath suitable for identity and cache keys."""
+    if not path:
+        return ""
+    raw = os.fspath(path)
+    try:
+        canon = os.path.realpath(raw)
+    except OSError:
+        canon = os.path.abspath(raw)
+    return os.path.normcase(os.path.normpath(canon))
 
-    model_name = os.path.splitext(os.path.basename(model_path))[0]
-    return f"{model_type}/{model_name}"
+
+def make_canonical_id(path: str, *, is_canonical: bool = False) -> str:
+    """Return a stable canonical per-file identifier (`chid:<24-hex>`)."""
+    canon = path if is_canonical else canonical_file_path(path)
+    if not canon:
+        return ""
+    digest = hashlib.sha256(canon.encode("utf-8", errors="surrogateescape")).hexdigest()[:24]
+    return f"chid:{digest}"
+
+
+def get_name(model_path: str, model_type: str, use_addnet_hash: bool = False) -> str:
+    """Return an isolated hash cache key scoped by model_type, hash mode, and canonical file path."""
+    canon = canonical_file_path(model_path)
+    mode = "addnet" if use_addnet_hash else "sha256"
+    return f"ch_v2:{model_type}:{mode}:{canon}"
 
 
 def get_opts(key):
@@ -154,27 +175,68 @@ def get_opts(key):
     return opts.data.get(key, None)
 
 
-def gen_file_sha256(filename:str, model_type="lora", use_addnet_hash=False) -> str:
-    """ return a sha256 hash for a file """
+def sha256_from_cache(filename: str, model_type: str = "lora", use_addnet_hash: bool = False) -> str | None:
+    """Return cached SHA256 only when canonical path, hash mode, exact size, and exact mtime_ns match."""
+    try:
+        st = os.stat(filename)
+    except OSError:
+        return None
 
-    cache = sha256_cache.cache
-    dump_cache = sha256_cache.dump_cache
-    model_name = get_name(filename, model_type)
+    canon = canonical_file_path(filename)
+    mode = "addnet" if use_addnet_hash else "sha256"
+    cache_key = get_name(filename, model_type, use_addnet_hash=use_addnet_hash)
 
-    sha256_hashes = None
-    if use_addnet_hash:
-        sha256_hashes = cache("hashes-addnet")
-    else:
-        sha256_hashes = cache("hashes")
+    try:
+        sha256_hashes = sha256_cache.cache("hashes-addnet" if use_addnet_hash else "hashes")
+    except Exception:
+        return None
 
-    sha256_value = hashes.sha256_from_cache(filename, model_name, use_addnet_hash)
-    if sha256_value is not None:
-        yield sha256_value
-        return
+    if sha256_hashes is None or not hasattr(sha256_hashes, "get"):
+        return None
 
-    if shared.cmd_opts.no_hashing:
+    cached_entry = sha256_hashes.get(cache_key)
+    if not isinstance(cached_entry, dict):
+        return None
+
+    cached_sha256 = cached_entry.get("sha256")
+    cached_size = cached_entry.get("size")
+    cached_mtime_ns = cached_entry.get("mtime_ns")
+    cached_mode = cached_entry.get("mode")
+    cached_path = cached_entry.get("path")
+
+    if (
+        isinstance(cached_sha256, str)
+        and cached_sha256
+        and cached_path == canon
+        and cached_mode == mode
+        and isinstance(cached_size, int)
+        and cached_size == st.st_size
+        and isinstance(cached_mtime_ns, int)
+        and cached_mtime_ns == st.st_mtime_ns
+    ):
+        return cached_sha256
+
+    return None
+
+
+def gen_file_sha256(filename: str, model_type: str = "lora", use_addnet_hash: bool = False, use_cache: bool = True):
+    """Return a sha256 hash for a file, isolating cache entries by canonical path and hash mode."""
+    if use_cache:
+        sha256_value = sha256_from_cache(filename, model_type=model_type, use_addnet_hash=use_addnet_hash)
+        if sha256_value is not None:
+            yield sha256_value
+            return
+
+    if getattr(getattr(shared, "cmd_opts", None), "no_hashing", False):
         printD("SD WebUI Civitai Helper requires hashing functions for this feature. \
             Please remove the commandline argument `--no-hashing` for this functionality.")
+        yield None
+        return
+
+    try:
+        st_before = os.stat(filename)
+    except OSError as exc:
+        printD(f"Cannot stat model file for hashing: {filename} ({exc})")
         yield None
         return
 
@@ -186,12 +248,27 @@ def gen_file_sha256(filename:str, model_type="lora", use_addnet_hash=False) -> s
 
     printD(f"sha256: {sha256_value}")
 
-    sha256_hashes[model_name] = {
-        "mtime": os.path.getmtime(filename),
-        "sha256": sha256_value,
-    }
-
-    dump_cache()
+    try:
+        st_after = os.stat(filename)
+        if (
+            sha256_value
+            and st_after.st_size == st_before.st_size
+            and st_after.st_mtime_ns == st_before.st_mtime_ns
+        ):
+            cache_key = get_name(filename, model_type, use_addnet_hash=use_addnet_hash)
+            sha256_hashes = sha256_cache.cache("hashes-addnet" if use_addnet_hash else "hashes")
+            if sha256_hashes is not None and hasattr(sha256_hashes, "__setitem__"):
+                sha256_hashes[cache_key] = {
+                    "path": canonical_file_path(filename),
+                    "mode": "addnet" if use_addnet_hash else "sha256",
+                    "size": st_after.st_size,
+                    "mtime": st_after.st_mtime,
+                    "mtime_ns": st_after.st_mtime_ns,
+                    "sha256": sha256_value,
+                }
+                sha256_cache.dump_cache()
+    except Exception as exc:
+        printD(f"Skipping hash cache write for {filename}: {exc}")
 
     yield sha256_value
 
@@ -238,8 +315,172 @@ def read_chunks(file, size=io.DEFAULT_BUFFER_SIZE) -> bytes:
         yield chunk
 
 
-def get_subfolders(folder:str) -> list[str]:
-    """ return: list of subfolders """
+def _get_catalog_scan_module():
+    try:
+        from modules import catalog_scan
+        return catalog_scan
+    except Exception:
+        return None
+
+
+def _dir_visit_key(path: str, st: os.stat_result) -> tuple:
+    """Return a cycle-safe directory identity key using (st_dev, st_ino) with canonical-path fallback."""
+    if st.st_ino != 0:
+        return ("ino", st.st_dev, st.st_ino)
+    try:
+        full_st = os.stat(path)
+        if full_st.st_ino != 0:
+            return ("ino", full_st.st_dev, full_st.st_ino)
+    except OSError:
+        pass
+    return ("path", canonical_file_path(path))
+
+
+def walk_dir_safe(
+    folder: str,
+    *,
+    allowed_extensions=None,
+    include_dirs: bool = False,
+    follow_symlinks: bool = True,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Iterative scandir traversal with (st_dev, st_ino) symlink cycle detection and OSError isolation."""
+    ext_set = {e.lower() for e in allowed_extensions} if allowed_extensions is not None else None
+    items: list[str] = []
+    errors: list[tuple[str, str]] = []
+    visited_dirs: set[tuple] = set()
+
+    try:
+        root_st = os.stat(folder)
+        if not stat.S_ISDIR(root_st.st_mode):
+            return [], [(folder, "not a directory")]
+        visited_dirs.add(_dir_visit_key(folder, root_st))
+    except OSError as exc:
+        return [], [(folder, str(exc))]
+
+    stack: list[str] = [folder]
+    while stack:
+        cur_dir = stack.pop()
+        subdirs: list[str] = []
+        file_entries: list[str] = []
+        try:
+            with os.scandir(cur_dir) as it:
+                while True:
+                    try:
+                        entry = next(it)
+                    except StopIteration:
+                        break
+                    except OSError as exc:
+                        errors.append((cur_dir, str(exc)))
+                        break
+
+                    full_path = os.path.join(cur_dir, entry.name)
+                    try:
+                        if not follow_symlinks and entry.is_symlink():
+                            continue
+                        est = entry.stat(follow_symlinks=follow_symlinks)
+                    except OSError as exc:
+                        errors.append((full_path, str(exc)))
+                        continue
+
+                    if stat.S_ISDIR(est.st_mode):
+                        dir_key = _dir_visit_key(full_path, est)
+                        if dir_key not in visited_dirs:
+                            visited_dirs.add(dir_key)
+                            subdirs.append(full_path)
+                            if include_dirs:
+                                file_entries.append(full_path)
+                    elif stat.S_ISREG(est.st_mode):
+                        if ext_set is not None:
+                            _, ext = os.path.splitext(entry.name.lower())
+                            if ext not in ext_set:
+                                continue
+                        file_entries.append(full_path)
+        except OSError as exc:
+            errors.append((cur_dir, str(exc)))
+            continue
+
+        file_entries.sort()
+        items.extend(file_entries)
+        subdirs.sort(reverse=True)
+        stack.extend(subdirs)
+
+    return items, errors
+
+
+def scan_folders_safe(
+    folders: list[str],
+    *,
+    scope: str = "ch_scan",
+    allowed_extensions=None,
+    include_dirs: bool = False,
+    follow_symlinks: bool = True,
+    stall_timeout: float | None = None,
+    prune_others: bool = True,
+) -> list[tuple[str, list[str]]]:
+    """Scan model folders using reForge's bounded catalog_scan when available, or cycle-safe scandir fallback."""
+    if not folders:
+        return []
+
+    catalog_scan = _get_catalog_scan_module()
+    if catalog_scan is not None and hasattr(catalog_scan, "scan_file_origins"):
+        norm_to_raw: dict[str, str] = {}
+        ordered_raw: list[str] = []
+        for folder in folders:
+            if not folder:
+                continue
+            norm = catalog_scan.normalize_origin_key(folder)
+            if not norm or norm in norm_to_raw:
+                continue
+            norm_to_raw[norm] = folder
+            ordered_raw.append(folder)
+
+        if not ordered_raw:
+            return []
+
+        scan_results = catalog_scan.scan_file_origins(
+            scope,
+            ordered_raw,
+            allowed_extensions=allowed_extensions,
+            include_dirs=include_dirs,
+            follow_symlinks=follow_symlinks,
+            stall_timeout=stall_timeout,
+            warn_unavailable=False,
+            prune_others=prune_others,
+        )
+        out: list[tuple[str, list[str]]] = []
+        for res in scan_results:
+            raw_folder = norm_to_raw.get(res.origin, res.origin)
+            if res.status in ("ok", "partial_error"):
+                if res.status == "partial_error":
+                    printD(f"Partial scan error on {raw_folder}: {res.detail}")
+                out.append((raw_folder, list(res.items)))
+            else:
+                printD(f"Skipping origin {raw_folder} ({res.status}/{res.code}): {res.detail}")
+        return out
+
+    out = []
+    seen_real: set[str] = set()
+    for folder in folders:
+        if not folder:
+            continue
+        canon = canonical_file_path(folder)
+        if canon in seen_real:
+            continue
+        seen_real.add(canon)
+        items, errors = walk_dir_safe(
+            folder,
+            allowed_extensions=allowed_extensions,
+            include_dirs=include_dirs,
+            follow_symlinks=follow_symlinks,
+        )
+        for failed_path, detail in errors:
+            printD(f"Skipping unreadable path {failed_path}: {detail}")
+        out.append((folder, items))
+    return out
+
+
+def get_subfolders(folder: str) -> list[str]:
+    """Return list of subfolders using bounded, cycle-safe traversal."""
     printD(f"Get subfolder for: {folder}")
     if not folder:
         printD("folder can not be None")
@@ -249,48 +490,48 @@ def get_subfolders(folder:str) -> list[str]:
         printD("path is not a folder")
         return []
 
-    prefix_len = len(folder)
-    full_dirs_searched = []
-    subfolders = []
-    for root, dirs, _ in os.walk(folder, followlinks=True):
-        if root == folder:
-            continue
-
-        # Prevent following recursive symlinks
-        follow = []
-        for directory in dirs:
-            full_dir_path = os.path.join(root, directory)
-            try:
-                canonical_dir = os.path.realpath(full_dir_path, strict=True)
-                if canonical_dir not in full_dirs_searched:
-                    full_dirs_searched.append(canonical_dir)
-                    follow.append(directory)
-
-            except OSError:
-                printD(f"Symlink loop: {directory}")
+    abs_folder = os.path.normpath(os.path.abspath(folder))
+    subfolders: list[str] = []
+    for _origin, dirs in scan_folders_safe(
+        [folder],
+        scope="ch_subfolders",
+        allowed_extensions=(),
+        include_dirs=True,
+        follow_symlinks=True,
+        prune_others=False,
+    ):
+        for full_dir in dirs:
+            abs_dir = os.path.normpath(os.path.abspath(full_dir))
+            if abs_dir == abs_folder:
                 continue
-
-        # Get subfolder path
-        subfolder = root[prefix_len:]
-        subfolders.append(subfolder)
-
-        # Update dirs parameter to prevent following recursive symlinks
-        dirs[:] = follow
+            try:
+                rel = os.path.relpath(abs_dir, abs_folder)
+            except ValueError:
+                continue
+            if rel and rel != "." and not rel.startswith(".."):
+                subfolders.append(os.sep + rel)
 
     return subfolders
 
 
-def find_file_in_folders(folders:list, filename:str) -> str:
+def find_file_in_folders(folders: list, filename: str) -> str | None:
     """
-    Searches a directory for a filename,
+    Searches directories for a filename using bounded, cycle-safe traversal.
 
-    return: filename:str or None
+    return: filepath:str or None
     """
-    for folder in folders:
-        for root, _, files in os.walk(folder, followlinks=True):
-            if filename in files:
-                # found file
-                return os.path.join(root, filename)
+    if not folders or not filename:
+        return None
+    for _origin, files in scan_folders_safe(
+        list(folders),
+        scope="ch_find_file",
+        allowed_extensions=None,
+        follow_symlinks=True,
+        prune_others=False,
+    ):
+        for filepath in files:
+            if os.path.basename(filepath) == filename:
+                return filepath
 
     return None
 

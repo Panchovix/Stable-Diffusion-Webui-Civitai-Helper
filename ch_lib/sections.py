@@ -78,12 +78,24 @@ def get_model_info_by_url_section():
     """ Get Civitai Model Info by Model Page URL Section """
 
     def get_model_names_by_input(model_type, empty_info_only):
-        names = civitai.get_model_names_by_input(model_type, empty_info_only)
+        choices = civitai.get_model_selector_choices(model_type, empty_info_only)
         if util.GRADIO_FALLBACK:
-            return model_name_drop.update(choices=names, value=None)
-        return gr.Dropdown(choices=names, value=None)
+            return model_name_drop.update(choices=choices, value=None)
+        return gr.Dropdown(choices=choices, value=None)
 
-    no_info_model_names = civitai.get_model_names_by_input("ckp", False)
+    def lazy_load_model_names(model_type, empty_info_only, current_value, loaded):
+        if loaded:
+            return [gr.update(), True]
+        choices = civitai.get_model_selector_choices(model_type, empty_info_only)
+        valid_values = {val for _, val in choices}
+        kept_value = current_value if current_value in valid_values else None
+        if util.GRADIO_FALLBACK:
+            return [model_name_drop.update(choices=choices, value=kept_value), True]
+        return [gr.Dropdown(choices=choices, value=kept_value), True]
+
+    # Populate initially ONLY from already-loaded in-memory core catalog (zero disk I/O during UI build)
+    no_info_model_names = civitai.get_initial_model_selector_choices("ckp")
+    model_list_loaded = gr.State(bool(no_info_model_names))
 
     with gr.Column():
         gr.Markdown("### Get Model Info from Civitai by URL")
@@ -154,6 +166,15 @@ def get_model_info_by_url_section():
         ],
         outputs=model_name_drop
     )
+    if hasattr(model_name_drop, "focus"):
+        model_name_drop.focus(
+            lazy_load_model_names,
+            inputs=[
+                model_type_drop, empty_info_only_ckb,
+                model_name_drop, model_list_loaded
+            ],
+            outputs=[model_name_drop, model_list_loaded]
+        )
 
     get_civitai_model_info_by_id_btn.click(
         model_action_civitai.get_model_info_by_input,

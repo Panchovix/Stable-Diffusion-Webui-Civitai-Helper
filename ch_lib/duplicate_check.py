@@ -82,18 +82,25 @@ def gather_model_data(model_types, cached_hash):
 
 def scan_dir(model_folder, model_type, cached_hash):
     """
-        Scans dir for models and their metadata
+        Scans dir for models and their metadata using bounded, cycle-safe traversal.
     """
 
     suffix = f"{civitai.SUFFIX}{model.CIVITAI_EXT}"
-    suffix_len = -len(suffix)
 
     metadata = []
     util.printD(f"Scanning path: {model_folder}")
-    for root, _, files in os.walk(model_folder, followlinks=True):
-        for filename in files:
+    for _origin, files in util.scan_folders_safe(
+        [model_folder],
+        scope=f"ch_dup_{model_type}",
+        allowed_extensions=[model.CIVITAI_EXT],
+        follow_symlinks=True,
+        prune_others=False,
+    ):
+        for filepath in files:
+            filename = os.path.basename(filepath)
+            root = os.path.dirname(filepath)
             try:
-                if filename[suffix_len:] == suffix:
+                if filename.endswith(suffix):
                     for result in parse_metadata(model_folder, root, filename, suffix, model_type, cached_hash):
                         yield result
                     data = result
@@ -101,7 +108,7 @@ def scan_dir(model_folder, model_type, cached_hash):
                         metadata.append(data)
 
             except (IndexError, KeyError, ValueError):
-                util.printD(f"Error occurred on file `{root}/{filename}`")
+                util.printD(f"Error occurred on file `{filepath}`")
                 traceback.print_exc()
                 util.printD("You can probably ignore this")
                 continue
@@ -109,12 +116,25 @@ def scan_dir(model_folder, model_type, cached_hash):
     yield metadata
 
 
+def _relative_subpath(model_path, folder):
+    abs_folder = os.path.normpath(os.path.abspath(folder)) if folder else ""
+    abs_model = os.path.normpath(os.path.abspath(model_path))
+    if abs_folder:
+        try:
+            if os.path.commonpath([abs_folder, abs_model]) == abs_folder:
+                rel = os.path.relpath(abs_model, abs_folder).replace("\\", "/")
+                return f"/{rel.lstrip('/')}"
+        except ValueError:
+            pass
+    return f"/{os.path.basename(model_path)}"
+
+
 def parse_metadata(model_folder, root, filename, suffix, model_type, cached_hash):
     """ Parses model JSON file for hash / other metadata """
 
     metadata = {}
 
-    filepath = f"{root}/{filename}"
+    filepath = os.path.join(root, filename)
     model_name = filename[:-len(suffix)]
 
     util.printD(f"Processing {model_name}")
@@ -155,12 +175,14 @@ def parse_metadata(model_folder, root, filename, suffix, model_type, cached_hash
         yield result
     sha256 = result
 
+    subpath = _relative_subpath(model_path, model_folder)
     metadata = {
         "model_name": model_name,
         "civitai_name": model_info["model"]["name"],
         "description": description,
         "model_path": model_path,
-        "subpath": model_path[len(model_folder):],
+        "canonical_id": util.make_canonical_id(model_path),
+        "subpath": subpath,
         "model_type": model_type,
         "hash": sha256,
         "search_term": make_search_term(model_type, model_path, sha256, model_folder=model_folder)
@@ -171,7 +193,8 @@ def parse_metadata(model_folder, root, filename, suffix, model_type, cached_hash
 
 def get_hash(model_path, model_file, model_type, cached_hash):
     """
-        Get or calculate hash of `model_path/model_file`
+        Get or calculate hash of `model_path/model_file`.
+        When `cached_hash` is False, bypasses both metadata and disk hash caches for a true recompute.
     """
 
     sha256 = None
@@ -201,32 +224,34 @@ def get_hash(model_path, model_file, model_type, cached_hash):
     for result in util.gen_file_sha256(
         model_path,
         model_type=model_hash_type,
-        use_addnet_hash=False
+        use_addnet_hash=False,
+        use_cache=bool(cached_hash),
     ):
         yield result
 
-    sha256 = result.upper()
+    sha256 = result.upper() if result else ""
 
     yield sha256
 
 
 def make_search_term(model_type, model_path, sha256, model_folder=None):
-    """ format search term for the correct model type """
+    """ Format canonical search term embedding stable canonical ID while keeping sha256 as last token. """
 
     folder = model_folder or model.folders[model_type]
-    subpath = model_path[len(folder):] if model_path.startswith(folder) else os.path.basename(model_path)
-    sha256 = sha256.lower()
-
-    if not subpath.startswith("/"):
-        subpath = f"/{subpath}"
+    subpath = _relative_subpath(model_path, folder)
+    canonical_id = util.make_canonical_id(model_path)
+    sha256 = (sha256 or "").lower()
 
     if model_type == "hyper":
         snippet = subpath.split(".")
-        snippet.pop()
+        if len(snippet) > 1:
+            snippet.pop()
         subpath = ".".join(snippet)
-        return f"{subpath}"
+        return f"{canonical_id} {subpath}" if canonical_id else f"{subpath}"
 
-    # All other supported model types seem to use this format
+    # Canonical ID first, subpath middle, lowercase sha256 last (matches remove_dup_card & verification)
+    if canonical_id:
+        return f"{canonical_id} {subpath} {sha256}"
     return f"{subpath} {sha256}"
 
 
@@ -291,9 +316,9 @@ def make_model_card(model_data):
     bg_image = get_preview(model_data["model_path"])
     style = "font-size:100%"
     model_name = model_data["model_name"]
-    subpath = model_data["subpath"].replace("'", "\\'")
+    subpath = model_data["subpath"].replace("\\", "\\\\").replace("'", "\\'")
     description = html.escape(model_data["description"])
-    search_term = model_data["search_term"].replace("'", "\\'")
+    search_term = model_data["search_term"].replace("\\", "\\\\").replace("'", "\\'")
     model_type = model_data["model_type"]
 
     util.printD(subpath)
