@@ -687,8 +687,55 @@ def get_potential_model_preview_files(model_path, all_prevs=False):
     return preview_files
 
 
+def has_sibling_model_same_stem(model_path: str) -> bool:
+    """Return True if another model file with the same stem exists in the same directory."""
+    if not model_path:
+        return False
+    directory = os.path.dirname(os.path.abspath(model_path))
+    filename = os.path.basename(model_path)
+    stem, _ = os.path.splitext(filename)
+    if not stem or not directory:
+        return False
+
+    allowed_exts = {ext.lower() for ext in EXTS}
+    case_sensitive = os.name != "nt"
+    stem_cmp = stem if case_sensitive else stem.casefold()
+    filename_cmp = filename if case_sensitive else filename.casefold()
+
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                name = entry.name
+                name_cmp = name if case_sensitive else name.casefold()
+                if name_cmp == filename_cmp:
+                    continue
+                cand_stem, cand_ext = os.path.splitext(name)
+                if cand_ext.lower() not in allowed_exts:
+                    continue
+                cand_stem_cmp = cand_stem if case_sensitive else cand_stem.casefold()
+                if cand_stem_cmp != stem_cmp:
+                    continue
+                cand_path = os.path.join(directory, name)
+                if os.path.lexists(cand_path) and (os.path.islink(cand_path) or os.path.isfile(cand_path)):
+                    return True
+    except OSError:
+        # Fail safe: preserve shared sidecars when directory cannot be inspected
+        return True
+
+    return False
+
+
 def get_model_files_from_model_path(model_path):
-    """ return: list of paths """
+    """ return: list of paths (preserving shared sidecars when a same-stem sibling model exists) """
+    if not model_path:
+        return []
+
+    if not os.path.lexists(model_path):
+        return []
+
+    if has_sibling_model_same_stem(model_path):
+        util.printD(f"Preserving shared sidecar/preview files for {model_path} because a same-stem sibling model exists")
+        return [model_path]
 
     base, _ = os.path.splitext(model_path)
 
@@ -700,12 +747,22 @@ def get_model_files_from_model_path(model_path):
 
     paths = paths + preview_paths
 
-    return [path for path in paths if os.path.isfile(path)]
+    out = []
+    seen = set()
+    for path in paths:
+        if path in seen:
+            continue
+        seen.add(path)
+        if os.path.lexists(path) and (os.path.islink(path) or os.path.isfile(path)):
+            out.append(path)
+    return out
 
 
 build_catalog = catalog.build_catalog
 get_in_memory_core_catalog = catalog.get_in_memory_core_catalog
 resolve_model = catalog.resolve_model
+verify_entry_identity_live = catalog.verify_entry_identity_live
+has_surviving_duplicate_copy = catalog.has_surviving_duplicate_copy
 make_canonical_id = util.make_canonical_id
 
 

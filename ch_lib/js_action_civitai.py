@@ -8,6 +8,7 @@ import webbrowser
 import gradio as gr
 from . import util
 from . import model
+from . import catalog
 from . import civitai
 from . import msg_handler
 from . import downloader
@@ -334,7 +335,7 @@ def resolve_entry_from_js_msg(result, *, destructive: bool = True):
         util.printD(output)
         return None, output
 
-    if not os.path.isfile(res.entry.path):
+    if not os.path.lexists(res.entry.path) or not (os.path.islink(res.entry.path) or os.path.isfile(res.entry.path)):
         output = f"Cancelled (missing): Model {res.entry.path} no longer exists on disk"
         util.error(output)
         util.printD(output)
@@ -415,7 +416,7 @@ def rename_model_by_path(msg):
         new_path = make_new_filename(candidate_file, model_name, new_name)
         if new_path is None:
             continue
-        if os.path.exists(new_path):
+        if os.path.lexists(new_path):
             output = f"Cancelled (target_exists): Destination already exists: {new_path}"
             util.error(output)
             util.printD(output)
@@ -428,10 +429,10 @@ def rename_model_by_path(msg):
         util.printD(output)
         return output
 
-    # Final canonical identity confirmation immediately prior to disk mutation
-    live_canon = util.canonical_file_path(model_path)
-    if live_canon != entry.canonical_path or util.make_canonical_id(live_canon, is_canonical=True) != entry.canonical_id:
-        output = f"Cancelled (identity_changed): File identity changed before rename for {model_path}"
+    # Final lexical/symlink/root identity confirmation immediately prior to disk mutation
+    ok, identity_err = catalog.verify_entry_identity_live(entry, result.get("model_type"))
+    if not ok:
+        output = f"Cancelled (identity_changed): {identity_err}"
         util.error(output)
         util.printD(output)
         return output
@@ -452,8 +453,10 @@ def rename_model_by_path(msg):
 
 def remove_model_by_path(msg):
     """
-    Remove a model file and all related ch_helper/
-    preview image files after strict canonical/root/hash revalidation.
+    Remove a model file and all related unshared ch_helper/
+    preview image files after strict lexical/root/symlink/hash revalidation.
+    For duplicate-card removals, confirms at least one other accessible cataloged
+    copy with matching valid SHA256 survives before permitting deletion.
     """
     util.printD("Start remove_model_by_path")
 
@@ -462,12 +465,26 @@ def remove_model_by_path(msg):
     if entry is None:
         return err or "Could not remove model."
 
+    model_type = result.get("model_type")
     model_path = entry.path
+    parsed = catalog.parse_model_reference(model_type, result.get("search_term", ""), model.EXTS)
+    is_duplicate_delete = bool(
+        result.get("duplicate_delete") or result.get("require_duplicate_survivor")
+    ) or parsed.is_duplicate_ref
 
-    # Final canonical identity confirmation immediately prior to disk mutation
-    live_canon = util.canonical_file_path(model_path)
-    if live_canon != entry.canonical_path or util.make_canonical_id(live_canon, is_canonical=True) != entry.canonical_id:
-        output = f"Cancelled (identity_changed): File identity changed before removal for {model_path}"
+    if is_duplicate_delete:
+        effective_hash = (result.get("expected_hash") or "").strip().lower() or parsed.expected_hash
+        survives, surv_err = catalog.has_surviving_duplicate_copy(entry, model_type, effective_hash)
+        if not survives:
+            output = f"Cancelled (no_duplicate_survivor): {surv_err}"
+            util.error(output)
+            util.printD(output)
+            return output
+
+    # Final lexical/symlink/root identity confirmation immediately prior to disk mutation
+    ok, identity_err = catalog.verify_entry_identity_live(entry, model_type)
+    if not ok:
+        output = f"Cancelled (identity_changed): {identity_err}"
         util.error(output)
         util.printD(output)
         return output

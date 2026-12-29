@@ -3,6 +3,8 @@ Used for downloading files
 """
 from __future__ import annotations
 from collections.abc import Generator
+import contextlib
+import contextvars
 import os
 import platform
 import time
@@ -15,9 +17,40 @@ from . import util
 
 DL_EXT = ".downloading"
 MAX_RETRIES = 30
+BROWSER_MAX_RETRIES = 2
+BROWSER_MAX_BACKOFF_SECONDS = 10.0
+BROWSER_REQUEST_TIMEOUT = 15
+
+_REQUEST_POLICY: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "ch_request_policy", default=None
+)
 
 # disable ssl warning info
 urllib3.disable_warnings()
+
+
+@contextlib.contextmanager
+def request_policy(
+    *,
+    max_retries: int | None = None,
+    max_total_backoff: float | None = None,
+    timeout: float | None = None,
+):
+    """Temporarily override retry, total backoff, and timeout limits for `request_get`."""
+    prev = _REQUEST_POLICY.get()
+    merged = dict(prev) if prev else {}
+    if max_retries is not None:
+        merged["max_retries"] = max(0, int(max_retries))
+    if max_total_backoff is not None:
+        merged["max_total_backoff"] = max(0.0, float(max_total_backoff))
+    if timeout is not None:
+        merged["timeout"] = float(timeout)
+    token = _REQUEST_POLICY.set(merged)
+    try:
+        yield
+    finally:
+        _REQUEST_POLICY.reset(token)
+
 
 def calculate_stepback_delay_seconds(
     retries: int
@@ -36,32 +69,61 @@ def calculate_stepback_delay_seconds(
 def request_get(
     url:str,
     headers:dict | None=None,
-    retries=0
+    retries:int=0,
+    *,
+    max_retries:int | None=None,
+    max_total_backoff:float | None=None,
+    timeout:float | None=None,
 ) -> tuple[Literal[True], requests.Response] | tuple[Literal[False], str]:
     """
-    Performs a GET request
+    Performs a GET request with bounded retries and clean network exception handling.
 
     returns: tuple(success:bool, response:Response or failure message:str)
     """
+    policy = _REQUEST_POLICY.get() or {}
+    effective_max_retries = (
+        max(0, int(max_retries))
+        if max_retries is not None
+        else int(policy.get("max_retries", MAX_RETRIES))
+    )
+    effective_max_backoff = (
+        max(0.0, float(max_total_backoff))
+        if max_total_backoff is not None
+        else policy.get("max_total_backoff", None)
+    )
+    effective_timeout = (
+        float(timeout)
+        if timeout is not None
+        else float(policy.get("timeout", util.REQUEST_TIMEOUT))
+    )
 
-    headers = util.append_default_headers(headers or {})
+    headers = util.append_default_headers(dict(headers) if headers else {})
+    attempt = max(0, int(retries))
+    total_backoff = 0.0
 
-    try:
-        response = requests.get(
-            url,
-            stream=True,
-            verify=False,
-            headers=headers,
-            proxies=util.PROXIES,
-            timeout=util.REQUEST_TIMEOUT
-        )
+    while True:
+        try:
+            response = requests.get(
+                url,
+                stream=True,
+                verify=False,
+                headers=headers,
+                proxies=util.PROXIES,
+                timeout=effective_timeout
+            )
+        except (
+            TimeoutError,
+            requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.RequestException,
+        ) as exc:
+            output = f"GET Request failed for {url}: {exc}"
+            util.printD(output)
+            return (False, output)
 
-    except TimeoutError:
-        output = f"GET Request timed out for {url}"
-        print(output)
-        return (False, output)
+        if response.ok:
+            return (True, response)
 
-    if not response.ok:
         status_code = response.status_code
         reason = response.reason
         util.printD(util.indented_msg(
@@ -80,23 +142,30 @@ def request_get(
         if status_code == 416:
             response.raise_for_status()
 
-        if status_code != 404 and retries < MAX_RETRIES:
-            retry_delay = calculate_stepback_delay_seconds(retries)
+        is_retryable = status_code in (408, 429) or status_code >= 500
+        if is_retryable and attempt < effective_max_retries:
+            retry_delay = calculate_stepback_delay_seconds(attempt)
+            if effective_max_backoff is not None:
+                remaining_backoff = effective_max_backoff - total_backoff
+                if remaining_backoff <= 0:
+                    return (False, reason)
+                retry_delay = min(retry_delay, remaining_backoff)
+                total_backoff += retry_delay
+
             util.printD(f"Retrying after {retry_delay} seconds")
+
+            if hasattr(response, "close"):
+                try:
+                    response.close()
+                except Exception:
+                    pass
 
             # Step-back delay to allow for website to recover
             time.sleep(retry_delay)
-
-            # recursive retry
-            return request_get(
-                url,
-                headers,
-                retries + 1
-            )
+            attempt += 1
+            continue
 
         return (False, reason)
-
-    return (True, response)
 
 
 def visualize_progress(percent:int, downloaded:int, total:int, speed:int | float, show_bar=True) -> str:

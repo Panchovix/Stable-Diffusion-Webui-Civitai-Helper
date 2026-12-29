@@ -1,5 +1,5 @@
 """ -*- coding: UTF-8 -*-
-Unified model catalog, canonical per-file identifiers, and safe resolution path.
+Unified model catalog, lexical per-entry identifiers, and safe resolution path.
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from . import util
 _CANONICAL_ID_PREFIX_RE = re.compile(r"^(chid:[0-9a-fA-F]{16,64})(?:\s+(.*))?$")
 _HEX_HASH_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
 _BRACKET_FAMILY_PREFIX_RE = re.compile(r"^\[[^\[\]]+\]\s+(.+)$")
+_DUP_MARKER_TOKEN = "chdup"
 
 
 @dataclass(frozen=True)
@@ -19,9 +20,13 @@ class CatalogEntry:
     canonical_id: str
     model_type: str
     root: str
+    root_lexical: str
     root_realpath: str
     path: str
+    lexical_path: str
     canonical_path: str
+    is_symlink: bool
+    symlink_target: str | None
     relpath: str
     root_relpath: str
     filename: str
@@ -37,12 +42,13 @@ class ParsedModelRef:
     rel_path: str
     expected_hash: str | None
     extra_tags: tuple[str, ...]
+    is_duplicate_ref: bool = False
 
 
 @dataclass(frozen=True)
 class ResolutionResult:
     entry: CatalogEntry | None
-    status: str  # "ok" | "not_found" | "ambiguous" | "hash_mismatch" | "root_unavailable" | "path_mismatch" | "invalid_input"
+    status: str  # "ok" | "not_found" | "ambiguous" | "hash_mismatch" | "root_unavailable" | "path_mismatch" | "invalid_input" | "unverified_identity" | "hashing_disabled"
     reason: str = ""
 
 
@@ -64,15 +70,15 @@ def _path_parts(path: str) -> list[str]:
 
 
 def _root_suffix_labels(roots: list[tuple[str, str]]) -> dict[str, str]:
-    """Compute minimal human-readable unique labels for each distinct root_realpath."""
+    """Compute minimal human-readable unique labels for each distinct root_lexical."""
     unique_roots: list[tuple[str, str, list[str]]] = []
     seen: set[str] = set()
-    for root, root_real in roots:
-        if root_real in seen:
+    for root, root_lex in roots:
+        if root_lex in seen:
             continue
-        seen.add(root_real)
+        seen.add(root_lex)
         parts = _path_parts(root)
-        unique_roots.append((root, root_real, parts))
+        unique_roots.append((root, root_lex, parts))
 
     if not unique_roots:
         return {}
@@ -82,9 +88,9 @@ def _root_suffix_labels(roots: list[tuple[str, str]]) -> dict[str, str]:
     for depth in range(1, max_depth + 1):
         candidate_labels: dict[str, str] = {}
         seen_fold: dict[str, int] = {}
-        for root, root_real, parts in unique_roots:
+        for root, root_lex, parts in unique_roots:
             lbl = "/".join(parts[-depth:]) if parts else _to_posix(root)
-            candidate_labels[root_real] = lbl
+            candidate_labels[root_lex] = lbl
             fold = lbl.casefold()
             seen_fold[fold] = seen_fold.get(fold, 0) + 1
         if all(cnt == 1 for cnt in seen_fold.values()):
@@ -109,12 +115,15 @@ def _assign_display_names(raw_entries: list[dict]) -> list[CatalogEntry]:
         if len(group) == 1:
             disp = item["filename"]
         else:
-            distinct_roots = {(g["root"], g["root_realpath"]) for g in group}
+            distinct_roots = {(g["root"], g["root_lexical"]) for g in group}
             if len(distinct_roots) == 1:
                 disp = item["relpath"]
             else:
                 root_labels = _root_suffix_labels(list(distinct_roots))
-                root_lbl = root_labels.get(item["root_realpath"], os.path.basename(os.path.normpath(item["root"])))
+                root_lbl = root_labels.get(
+                    item["root_lexical"],
+                    os.path.basename(os.path.normpath(item["root"])),
+                )
                 disp = f"{root_lbl}/{item['relpath']}"
         provisional.append((item, disp))
         fold = disp.casefold()
@@ -129,9 +138,13 @@ def _assign_display_names(raw_entries: list[dict]) -> list[CatalogEntry]:
                 canonical_id=item["canonical_id"],
                 model_type=item["model_type"],
                 root=item["root"],
+                root_lexical=item["root_lexical"],
                 root_realpath=item["root_realpath"],
                 path=item["path"],
+                lexical_path=item["lexical_path"],
                 canonical_path=item["canonical_path"],
+                is_symlink=bool(item.get("is_symlink", False)),
+                symlink_target=item.get("symlink_target"),
                 relpath=item["relpath"],
                 root_relpath=item["root_relpath"],
                 filename=item["filename"],
@@ -151,10 +164,18 @@ def _build_ext_regex(exts: tuple[str, ...]) -> re.Pattern:
 
 
 def parse_model_reference(model_type: str, identifier: str, exts: tuple[str, ...]) -> ParsedModelRef:
-    """Parse canonical ID, relative/root-prefixed path, optional hash, and trailing family tags."""
+    """Parse canonical ID, relative/root-prefixed path, optional hash, duplicate marker, and trailing family tags."""
     raw = (identifier or "").strip()
     if not raw:
-        return ParsedModelRef(raw="", canonical_id=None, raw_path="", rel_path="", expected_hash=None, extra_tags=())
+        return ParsedModelRef(
+            raw="",
+            canonical_id=None,
+            raw_path="",
+            rel_path="",
+            expected_hash=None,
+            extra_tags=(),
+            is_duplicate_ref=False,
+        )
 
     canonical_id = None
     remainder = raw
@@ -171,11 +192,13 @@ def parse_model_reference(model_type: str, identifier: str, exts: tuple[str, ...
             rel_path="",
             expected_hash=None,
             extra_tags=(),
+            is_duplicate_ref=False,
         )
 
     raw_path = remainder
     expected_hash = None
     extra_tags: list[str] = []
+    is_duplicate_ref = False
 
     ext_re = _build_ext_regex(exts)
     ext_match = ext_re.match(remainder)
@@ -184,15 +207,31 @@ def parse_model_reference(model_type: str, identifier: str, exts: tuple[str, ...
         tail = (ext_match.group("tail") or "").strip()
         if tail:
             for token in tail.split():
-                if expected_hash is None and _HEX_HASH_RE.fullmatch(token):
+                if token.lower() == _DUP_MARKER_TOKEN:
+                    is_duplicate_ref = True
+                    extra_tags.append(_DUP_MARKER_TOKEN)
+                elif expected_hash is None and _HEX_HASH_RE.fullmatch(token):
                     expected_hash = token.lower()
                 else:
                     extra_tags.append(token)
     else:
-        parts = remainder.split()
-        if len(parts) > 1 and _HEX_HASH_RE.fullmatch(parts[-1]):
-            expected_hash = parts[-1].lower()
-            raw_path = remainder[: -(len(parts[-1]) + 1)].strip()
+        working = remainder
+        while True:
+            match_tail = re.match(r"^(?P<head>.+?)\s+(?P<tok>\S+)$", working)
+            if not match_tail:
+                break
+            tok = match_tail.group("tok")
+            if expected_hash is None and _HEX_HASH_RE.fullmatch(tok):
+                expected_hash = tok.lower()
+                working = match_tail.group("head").rstrip()
+                continue
+            if tok.lower() == _DUP_MARKER_TOKEN:
+                is_duplicate_ref = True
+                extra_tags.append(_DUP_MARKER_TOKEN)
+                working = match_tail.group("head").rstrip()
+                continue
+            break
+        raw_path = working.strip()
 
     rel_path = _normalize_rel(raw_path)
     return ParsedModelRef(
@@ -202,19 +241,65 @@ def parse_model_reference(model_type: str, identifier: str, exts: tuple[str, ...
         rel_path=rel_path,
         expected_hash=expected_hash,
         extra_tags=tuple(extra_tags),
+        is_duplicate_ref=is_duplicate_ref,
     )
 
 
-def build_catalog(model_type: str, *, stall_timeout: float | None = None) -> list[CatalogEntry]:
-    """Scan active configured roots for `model_type` using bounded, cycle-safe traversal."""
-    from . import model
+def build_catalog(
+    model_type: str,
+    *,
+    stall_timeout: float | None = None,
+    no_info_only: bool = False,
+    empty_info_only: bool = False,
+    include_lycoris: bool = True,
+) -> list[CatalogEntry]:
+    """Scan active configured roots for `model_type` using bounded, cycle-safe traversal.
+
+    Preserves exact lexical directory entry identity (NEVER collapsing distinct symlinks across
+    roots via realpath) and performs per-file lstat/islink/readlink/realpath and optional sidecar
+    filtering strictly inside the timeout-bounded worker thread.
+    """
+    from . import civitai, model
 
     if model_type not in model.folders:
         return []
 
-    model_folders = model.get_model_folders(model_type)
+    model_folders = model.get_model_folders(model_type, include_lycoris=include_lycoris)
     if not model_folders:
         return []
+
+    need_sidecar_filter = bool(no_info_only or empty_info_only)
+
+    def _build_worker_entry(origin: str, filepath: str, heartbeat, resolved_origin: str | None) -> dict | None:
+        heartbeat()
+        if need_sidecar_filter:
+            if not civitai.is_valid_file(
+                os.path.dirname(filepath),
+                os.path.basename(filepath),
+                bool(no_info_only),
+                bool(empty_info_only),
+            ):
+                return None
+            heartbeat()
+
+        is_lnk = os.path.islink(filepath)
+        link_target = os.readlink(filepath) if is_lnk else None
+        heartbeat()
+        canon = util.canonical_file_path(filepath)
+        if not canon:
+            return None
+        root_real = (
+            os.path.normcase(os.path.normpath(resolved_origin))
+            if resolved_origin
+            else util.canonical_file_path(origin)
+        )
+        return {
+            "path": filepath,
+            "canonical_path": canon,
+            "root_realpath": root_real,
+            "is_symlink": is_lnk,
+            "symlink_target": link_target,
+        }
 
     scanned = util.scan_folders_safe(
         model_folders,
@@ -223,20 +308,31 @@ def build_catalog(model_type: str, *, stall_timeout: float | None = None) -> lis
         follow_symlinks=True,
         stall_timeout=stall_timeout,
         prune_others=True,
+        entry_builder=_build_worker_entry,
+        task_key_extra=(
+            "ch_catalog_v2",
+            model_type,
+            bool(no_info_only),
+            bool(empty_info_only),
+            bool(include_lycoris),
+        ),
     )
 
     raw_entries: list[dict] = []
-    seen_canonical: set[str] = set()
+    seen_lexical: set[str] = set()
 
-    for root, files in scanned:
+    for root, built_items in scanned:
         abs_root = os.path.normpath(os.path.abspath(root))
-        root_real = util.canonical_file_path(root)
+        root_lex = util.lexical_file_path(abs_root)
         root_base = os.path.basename(abs_root)
-        for filepath in files:
-            canon = util.canonical_file_path(filepath)
-            if not canon or canon in seen_canonical:
+        for built in built_items:
+            if not isinstance(built, dict):
                 continue
-            seen_canonical.add(canon)
+            filepath = built["path"]
+            lex_path = util.lexical_file_path(filepath)
+            if not lex_path or lex_path in seen_lexical:
+                continue
+            seen_lexical.add(lex_path)
 
             abs_file = os.path.normpath(os.path.abspath(filepath))
             try:
@@ -247,16 +343,20 @@ def build_catalog(model_type: str, *, stall_timeout: float | None = None) -> lis
             filename = os.path.basename(filepath)
             stem, _ = os.path.splitext(filename)
             root_rel = f"{root_base}/{rel_posix}" if root_base else rel_posix
-            cid = util.make_canonical_id(canon, is_canonical=True)
+            cid = util.make_canonical_id(lex_path, is_canonical=True)
 
             raw_entries.append(
                 {
                     "canonical_id": cid,
                     "model_type": model_type,
                     "root": root,
-                    "root_realpath": root_real,
+                    "root_lexical": root_lex,
+                    "root_realpath": built["root_realpath"],
                     "path": filepath,
-                    "canonical_path": canon,
+                    "lexical_path": lex_path,
+                    "canonical_path": built["canonical_path"],
+                    "is_symlink": bool(built.get("is_symlink", False)),
+                    "symlink_target": built.get("symlink_target"),
                     "relpath": rel_posix,
                     "root_relpath": root_rel,
                     "filename": filename,
@@ -284,26 +384,32 @@ def get_in_memory_core_catalog(model_type: str) -> list[CatalogEntry]:
         return []
 
     raw_entries: list[dict] = []
-    seen_canonical: set[str] = set()
+    seen_lexical: set[str] = set()
     allowed_exts = {e.lower() for e in model.EXTS}
 
     for ckpt in list(ckpts.values()):
         filepath = getattr(ckpt, "filename", None)
         cached_real = getattr(ckpt, "_realpath", None)
-        if not filepath or not cached_real:
+        if not filepath:
             continue
         _, ext = os.path.splitext(filepath)
         if ext.lower() not in allowed_exts:
             continue
 
-        canon = os.path.normcase(os.path.normpath(cached_real))
-        if canon in seen_canonical:
-            continue
-        seen_canonical.add(canon)
-
         abs_file = os.path.normpath(os.path.abspath(filepath))
+        lex_path = util.lexical_file_path(abs_file)
+        if not lex_path or lex_path in seen_lexical:
+            continue
+        seen_lexical.add(lex_path)
+
+        canon = os.path.normcase(os.path.normpath(cached_real)) if cached_real else lex_path
         parent = os.path.dirname(abs_file)
-        root_real = os.path.normcase(os.path.normpath(os.path.dirname(cached_real)))
+        root_lex = util.lexical_file_path(parent)
+        root_real = (
+            os.path.normcase(os.path.normpath(os.path.dirname(cached_real)))
+            if cached_real
+            else root_lex
+        )
         filename = os.path.basename(abs_file)
         stem, _ = os.path.splitext(filename)
         root_base = os.path.basename(parent)
@@ -311,12 +417,16 @@ def get_in_memory_core_catalog(model_type: str) -> list[CatalogEntry]:
 
         raw_entries.append(
             {
-                "canonical_id": util.make_canonical_id(canon, is_canonical=True),
+                "canonical_id": util.make_canonical_id(lex_path, is_canonical=True),
                 "model_type": model_type,
                 "root": parent,
+                "root_lexical": root_lex,
                 "root_realpath": root_real,
                 "path": filepath,
+                "lexical_path": lex_path,
                 "canonical_path": canon,
+                "is_symlink": False,
+                "symlink_target": None,
                 "relpath": filename,
                 "root_relpath": root_rel,
                 "filename": filename,
@@ -358,16 +468,19 @@ def _matches_root_prefixed_path(entry: CatalogEntry, norm_path: str, *, case_sen
 
 
 def _entry_matches_rel_or_root(entry: CatalogEntry, norm_path: str, model_type: str) -> bool:
-    """Check whether `norm_path` is consistent with `entry` (exact relpath, root-prefixed path, or display_name)."""
+    """Check whether `norm_path` is consistent with `entry` (exact relpath or root-prefixed path).
+
+    Does NOT allow a bare filename `display_name` to match a file nested inside a subdirectory.
+    """
     if not norm_path:
         return True
     case_sensitive = os.name != "nt"
 
-    if _match_str(entry.display_name, norm_path, case_sensitive=case_sensitive):
-        return True
     if _match_str(entry.relpath, norm_path, case_sensitive=case_sensitive):
         return True
     if _matches_root_prefixed_path(entry, norm_path, case_sensitive=case_sensitive):
+        return True
+    if "/" in entry.display_name and _match_str(entry.display_name, norm_path, case_sensitive=case_sensitive):
         return True
     if model_type == "hyper":
         rel_no_ext = _to_posix(os.path.splitext(entry.relpath)[0])
@@ -379,8 +492,11 @@ def _entry_matches_rel_or_root(entry: CatalogEntry, norm_path: str, model_type: 
 
 
 def _compute_file_hash(filepath: str, model_type: str, *, use_addnet_hash: bool, use_cache: bool) -> str | None:
+    if util.is_hashing_disabled():
+        return None
+
     if not use_cache:
-        # Direct on-disk read for strict revalidation (even if --no-hashing is not set, bypass cache completely)
+        # Direct on-disk read for strict revalidation (bypass cache completely)
         try:
             with open(filepath, "rb") as fh:
                 result = None
@@ -405,7 +521,7 @@ def _entry_matches_hash(entry: CatalogEntry, expected_hash: str, *, use_cache: b
     """Verify whether `entry` matches `expected_hash` (full SHA256, AutoV2 prefix, or AutoV3/addnet hash)."""
     target = expected_hash.strip().lower()
     if not target:
-        return True
+        return False
 
     full_sha = _compute_file_hash(entry.path, entry.model_type, use_addnet_hash=False, use_cache=use_cache)
     if full_sha:
@@ -428,6 +544,43 @@ def _entry_matches_hash(entry: CatalogEntry, expected_hash: str, *, use_cache: b
     return False
 
 
+def _extract_sidecar_recorded_sha256(entry: CatalogEntry) -> str | None:
+    """Return recorded SHA256 from entry's `.civitai.info` sidecar if present and valid."""
+    from . import model
+
+    info_path, _ = model.get_model_info_paths(entry.path)
+    if not os.path.isfile(info_path):
+        return None
+    try:
+        info = model.load_model_info(info_path)
+    except Exception:
+        return None
+    if not isinstance(info, dict):
+        return None
+    files = info.get("files")
+    if not isinstance(files, list):
+        return None
+
+    case_sensitive = os.name != "nt"
+    fallback_hash: str | None = None
+    for fobj in files:
+        if not isinstance(fobj, dict):
+            continue
+        hashes = fobj.get("hashes")
+        if not isinstance(hashes, dict):
+            continue
+        raw_sha = hashes.get("SHA256") or hashes.get("sha256")
+        if not util.is_valid_sha256(raw_sha):
+            continue
+        sha_clean = raw_sha.strip().lower()
+        fname = fobj.get("name")
+        if isinstance(fname, str) and _match_str(os.path.basename(fname), entry.filename, case_sensitive=case_sensitive):
+            return sha_clean
+        if fallback_hash is None:
+            fallback_hash = sha_clean
+    return fallback_hash
+
+
 def _find_candidates_for_path(
     entries: list[CatalogEntry],
     model_type: str,
@@ -436,26 +589,22 @@ def _find_candidates_for_path(
     *,
     allow_filename_match: bool,
 ) -> list[CatalogEntry]:
-    """Match catalog entries by exact path, display_name, root-prefixed path, relpath, or (optionally) unique filename."""
+    """Match catalog entries by exact lexical path, root-prefixed path, relpath, or (optionally) display_name/filename."""
     case_sensitive = os.name != "nt"
 
-    # Tier C1: Exact absolute path match against active catalog entries
+    # Tier C1: Exact lexical absolute path match against active catalog entries (never realpath collapse)
     if raw_path and os.path.isabs(raw_path):
-        raw_abs = os.path.normcase(os.path.normpath(os.path.abspath(raw_path)))
-        raw_canon = util.canonical_file_path(raw_path) if os.path.exists(raw_path) else ""
-        abs_hits = [
-            e
-            for e in entries
-            if (raw_canon and e.canonical_path == raw_canon)
-            or os.path.normcase(os.path.normpath(os.path.abspath(e.path))) == raw_abs
-        ]
+        raw_lex = util.lexical_file_path(raw_path)
+        abs_hits = [e for e in entries if e.lexical_path == raw_lex]
         if abs_hits:
             return abs_hits
 
-    # Tier C2: Exact disambiguated display_name match
-    disp_hits = [e for e in entries if _match_str(e.display_name, norm_path, case_sensitive=case_sensitive)]
-    if disp_hits:
-        return disp_hits
+    # Tier C2: Disambiguated display_name match ONLY when allow_filename_match=True
+    # (Prevents legacy bare names like `/legacy.pt` from resolving to `sub/legacy.pt` via unique display_name.)
+    if allow_filename_match:
+        disp_hits = [e for e in entries if _match_str(e.display_name, norm_path, case_sensitive=case_sensitive)]
+        if disp_hits:
+            return disp_hits
 
     # Tier D: Root-prefixed path match (e.g. `LoRA/style/foo.safetensors` from search_terms_from_path)
     root_hits = [e for e in entries if _matches_root_prefixed_path(e, norm_path, case_sensitive=case_sensitive)]
@@ -483,8 +632,8 @@ def _find_candidates_for_path(
     return []
 
 
-def _revalidate_entry_on_disk(entry: CatalogEntry, model_type: str) -> tuple[bool, str]:
-    """Revalidate active root availability, containment, file existence, and canonical ID right before disk writes."""
+def verify_entry_identity_live(entry: CatalogEntry, model_type: str) -> tuple[bool, str]:
+    """Revalidate exact active root, lexical containment, existence, symlink status/target, and identity on disk."""
     from . import model
 
     model_dirs = model._get_model_dirs_module()
@@ -505,27 +654,97 @@ def _revalidate_entry_on_disk(entry: CatalogEntry, model_type: str) -> tuple[boo
             pass
 
     active_folders = model.get_model_folders(model_type)
-    active_root_reals = {util.canonical_file_path(f) for f in active_folders}
-    if entry.root_realpath not in active_root_reals:
+    active_root_lexicals = {util.lexical_file_path(f) for f in active_folders}
+    if entry.root_lexical not in active_root_lexicals:
         return False, f"Model root is no longer active in configuration: {entry.root}"
 
     try:
-        abs_root = os.path.normpath(os.path.abspath(entry.root))
-        abs_path = os.path.normpath(os.path.abspath(entry.path))
-        if os.path.commonpath([abs_root, abs_path]) != abs_root:
+        if os.path.commonpath([entry.root_lexical, entry.lexical_path]) != entry.root_lexical:
             return False, f"Model path escapes configured root: {entry.path}"
     except ValueError as exc:
         return False, f"Path root mismatch: {exc}"
 
-    if not os.path.isfile(entry.path):
-        return False, f"Model file no longer exists on disk: {entry.path}"
+    if not os.path.lexists(entry.path):
+        return False, f"Model entry no longer exists on disk: {entry.path}"
+
+    live_is_link = os.path.islink(entry.path)
+    if live_is_link != entry.is_symlink:
+        return False, f"Symlink status changed on disk for {entry.path}"
+
+    if entry.is_symlink:
+        try:
+            live_target = os.readlink(entry.path)
+        except OSError as exc:
+            return False, f"Could not read symlink target for {entry.path}: {exc}"
+        if live_target != entry.symlink_target:
+            return False, f"Symlink target changed on disk for {entry.path}"
+    else:
+        if not os.path.isfile(entry.path):
+            return False, f"Model file no longer exists as regular file on disk: {entry.path}"
+
+    live_lex = util.lexical_file_path(entry.path)
+    live_id = util.make_canonical_id(live_lex, is_canonical=True)
+    if live_lex != entry.lexical_path or live_id != entry.canonical_id:
+        return False, f"Lexical identity changed on disk for {entry.path}"
 
     live_canon = util.canonical_file_path(entry.path)
-    live_id = util.make_canonical_id(live_canon, is_canonical=True)
-    if live_canon != entry.canonical_path or live_id != entry.canonical_id:
-        return False, f"Canonical identity changed on disk for {entry.path}"
+    if live_canon != entry.canonical_path:
+        return False, f"Resolved target identity changed on disk for {entry.path}"
 
     return True, ""
+
+
+_revalidate_entry_on_disk = verify_entry_identity_live
+
+
+def _resolved_direct_link_target(link_path: str) -> str:
+    try:
+        raw_target = os.readlink(link_path)
+    except OSError:
+        return ""
+    if os.path.isabs(raw_target):
+        return util.lexical_file_path(raw_target)
+    return util.lexical_file_path(os.path.join(os.path.dirname(os.path.abspath(link_path)), raw_target))
+
+
+def has_surviving_duplicate_copy(
+    entry: CatalogEntry,
+    model_type: str,
+    expected_hash: str | None,
+    *,
+    stall_timeout: float | None = None,
+) -> tuple[bool, str]:
+    """Confirm at least one OTHER accessible cataloged physical copy with matching valid SHA256 survives."""
+    if util.is_hashing_disabled():
+        return False, "Cannot verify duplicate survivor while --no-hashing is enabled"
+
+    if not util.is_valid_sha256(expected_hash):
+        return False, "Duplicate deletion requires a valid full SHA256 hash"
+
+    target_hash = expected_hash.strip().lower()
+    entries = build_catalog(model_type, stall_timeout=stall_timeout, include_lycoris=False)
+
+    for other in entries:
+        if other.lexical_path == entry.lexical_path:
+            continue
+
+        # Ensure deleting `entry` cannot destroy or break `other`
+        if not entry.is_symlink:
+            if other.canonical_path == entry.canonical_path:
+                continue
+        else:
+            if other.is_symlink and _resolved_direct_link_target(other.path) == entry.lexical_path:
+                continue
+
+        ok, _err = verify_entry_identity_live(other, model_type)
+        if not ok:
+            continue
+
+        other_sha = _compute_file_hash(other.path, model_type, use_addnet_hash=False, use_cache=False)
+        if other_sha == target_hash:
+            return True, ""
+
+    return False, f"No other accessible cataloged copy with matching SHA256 survives for {entry.path}"
 
 
 def resolve_model(
@@ -545,10 +764,12 @@ def resolve_model(
 
     Guarantees:
     - Resolves strictly against currently active, healthy roots for `model_type`.
-    - Supports stable `chid:` canonical IDs, exact card path hints, disambiguated display names,
+    - Preserves exact lexical directory entry identity without collapsing symlinks via realpath.
+    - Supports stable lexical `chid:` IDs, exact card path hints, disambiguated display names,
       root-prefixed paths, relative paths, and trailing/bracketed family tags.
-    - Never uses basename fallback when `allow_filename_match=False` (all search_term & disk ops).
-    - Cancels on ambiguity, disconnected/removed root, or identity/hash mismatch.
+    - Never uses bare filename/display_name fallback when `allow_filename_match=False`.
+    - Cancels on ambiguity, disconnected/removed root, symlink drift, missing hash on destructive ops,
+      or content hash mismatch.
     """
     from . import model
 
@@ -578,7 +799,7 @@ def resolve_model(
 
     candidates: list[CatalogEntry] = []
 
-    # Tier A: Explicit canonical_id (`chid:...`) — never fall back if absent from active catalog
+    # Tier A: Explicit lexical canonical_id (`chid:...`) — never fall back or collapse symlinks
     if effective_cid:
         matches = [e for e in entries if e.canonical_id == effective_cid]
         if not matches:
@@ -595,16 +816,16 @@ def resolve_model(
                 f"Canonical ID {effective_cid} does not match path '{parsed.rel_path}'",
             )
         if path_hint:
-            hint_canon = util.canonical_file_path(path_hint)
-            if hint_canon != matched.canonical_path:
+            hint_lex = util.lexical_file_path(path_hint)
+            if hint_lex != matched.lexical_path:
                 return ResolutionResult(
                     None,
                     "path_mismatch",
-                    f"Canonical ID {effective_cid} does not match path hint '{path_hint}'",
+                    f"Canonical ID {effective_cid} does not match lexical path hint '{path_hint}'",
                 )
         candidates = [matched]
 
-    # Tier B: Explicit card path hint (e.g. from DOM copy-path button) — never fall back if absent
+    # Tier B: Explicit card lexical path hint — never fall back or collapse symlinks via realpath
     elif path_hint:
         model_dirs = model._get_model_dirs_module()
         if model_dirs is not None and hasattr(model_dirs, "is_path_volume_available"):
@@ -618,14 +839,8 @@ def resolve_model(
             except Exception as exc:
                 return ResolutionResult(None, "root_unavailable", str(exc))
 
-        hint_abs = os.path.normcase(os.path.normpath(os.path.abspath(path_hint)))
-        hint_canon = util.canonical_file_path(path_hint)
-        matches = [
-            e
-            for e in entries
-            if e.canonical_path == hint_canon
-            or os.path.normcase(os.path.normpath(os.path.abspath(e.path))) == hint_abs
-        ]
+        hint_lex = util.lexical_file_path(path_hint)
+        matches = [e for e in entries if e.lexical_path == hint_lex]
         if not matches:
             return ResolutionResult(
                 None,
@@ -641,7 +856,7 @@ def resolve_model(
             )
         candidates = [matched]
 
-    # Tiers C-F: Path / display_name / root-prefixed / relpath / (optional unique filename)
+    # Tiers C-F: Lexical path / root-prefixed / relpath / (optional display_name & unique filename)
     else:
         candidates = _find_candidates_for_path(
             entries,
@@ -670,13 +885,41 @@ def resolve_model(
             f"Could not locate {model_type} model matching '{identifier}' in active roots",
         )
 
-    # Step 3: Hash verification and disambiguation
+    # Step 3: Strict identity/hash verification and disambiguation
+    if strict_hash:
+        if util.is_hashing_disabled():
+            return ResolutionResult(
+                None,
+                "hashing_disabled",
+                f"Cannot verify content hash for '{identifier}' while --no-hashing is enabled",
+            )
+        if not effective_hash:
+            if len(candidates) == 1:
+                sidecar_sha = _extract_sidecar_recorded_sha256(candidates[0])
+                if sidecar_sha and not _entry_matches_hash(candidates[0], sidecar_sha, use_cache=False):
+                    return ResolutionResult(
+                        None,
+                        "hash_mismatch",
+                        f"File contents at '{candidates[0].path}' no longer match recorded metadata hash",
+                    )
+            return ResolutionResult(
+                None,
+                "unverified_identity",
+                f"Cannot confirm file identity for '{identifier}' without a content hash",
+            )
+
     must_verify_hash = bool(effective_hash) and (
         strict_hash
         or len(candidates) > 1
         or len(effective_hash) in (10, 12, 64)
     )
     if must_verify_hash and effective_hash:
+        if util.is_hashing_disabled():
+            return ResolutionResult(
+                None,
+                "hashing_disabled",
+                f"Cannot verify content hash for '{identifier}' while --no-hashing is enabled",
+            )
         verified = [
             cand
             for cand in candidates
@@ -700,9 +943,9 @@ def resolve_model(
 
     winner = candidates[0]
 
-    # Step 4: Final live disk & active-root revalidation for destructive operations
+    # Step 4: Final live disk, symlink, & active-root revalidation for destructive operations
     if revalidate_disk:
-        ok, err_reason = _revalidate_entry_on_disk(winner, model_type)
+        ok, err_reason = verify_entry_identity_live(winner, model_type)
         if not ok:
             return ResolutionResult(None, "root_unavailable", err_reason)
 

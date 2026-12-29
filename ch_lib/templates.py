@@ -46,8 +46,8 @@ no_download = Template(util.dedent("""
 """).strip())
 
 duplicate_card = Template(util.dedent("""
-    <a href='#' onclick="remove_dup_card(event, '$model_type', '$search_term')" onmouseover="display_ch_path(event, '$path')" onmouseout="hide_ch_path(event)" onmousemove="move_ch_path(event)">
-        <div class='card' style=$style data-name="$name">
+    <a href='#' onclick="remove_dup_card(event, '$model_type', '$search_term', '$model_path_js', '$root_path_js')" onmouseover="display_ch_path(event, '$path')" onmouseout="hide_ch_path(event)" onmousemove="move_ch_path(event)">
+        <div class='card' style=$style data-name="$name" data-path="$model_path_html" data-root="$root_path_html">
             $background_image
             <div class='actions'>
                 <div class='additional'>
@@ -55,6 +55,7 @@ duplicate_card = Template(util.dedent("""
                 </div>
                 <span class='name'>$name</span>
                 <span class='description'>$description</span>
+                <span class='ch-dup-path' style='font-size:80%;opacity:0.85;display:block;word-break:break-all;'>Root: $root_path_html<br>Path: $model_path_html</span>
             </div>
         </div>
     </a>

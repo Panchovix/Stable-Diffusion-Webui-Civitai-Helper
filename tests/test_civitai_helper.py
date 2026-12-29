@@ -740,6 +740,297 @@ class TestAuditC1IdentityAndResolution(CivitaiHelperBaseTest):
             self.assertEqual(calls, [])
         self.assertTrue(existing_dest.is_file())
 
+    def test_c1_symlink_lexical_identity_across_active_and_removed_roots(self):
+        from modules import model_dirs, shared
+        from ch_lib import duplicate_check, model
+
+        root_a = self.tmp / "driveA" / "loras"
+        root_b = self.tmp / "driveB" / "loras"
+        root_a.mkdir(parents=True)
+        root_b.mkdir(parents=True)
+
+        orig_a = self._write_model_with_info(root_a, "group/test.pt", b"symlink-target-weights", 101)
+        link_b = root_b / "group" / "test.pt"
+        link_b.parent.mkdir(parents=True, exist_ok=True)
+        link_b.symlink_to(orig_a)
+        link_info_b = Path(model.get_model_info_paths(str(link_b))[0])
+        link_info_b.write_text(
+            json.dumps({
+                "id": 202,
+                "modelId": 202,
+                "model": {"name": "test", "description": "alias"},
+                "files": [{"name": "test.pt", "hashes": {"SHA256": _sha256_file(orig_a)}}],
+            }),
+            encoding="utf-8",
+        )
+
+        # Build card while only B is active
+        shared.opts.data["extra_lora_dirs"] = str(root_b)
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+
+        term_b = duplicate_check.make_search_term("lora", str(link_b), _sha256_file(link_b), model_folder=str(root_b))
+        term_a = duplicate_check.make_search_term("lora", str(orig_a), _sha256_file(orig_a), model_folder=str(root_a))
+        self.assertNotEqual(term_b.split()[0], term_a.split()[0])
+
+        ret, targets = self._mock_js_action({
+            "action": "remove_card",
+            "model_type": "lora",
+            "search_term": term_b,
+        })
+        self.assertEqual(ret, "Done")
+        self.assertIn(link_b, targets)
+        self.assertNotIn(orig_a, targets)
+
+        # Enable A BEFORE B: catalog MUST keep BOTH distinct lexical entries and card B MUST stay on B
+        shared.opts.data["extra_lora_dirs"] = f"{root_a}\n{root_b}"
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+
+        entries = model.build_catalog("lora")
+        lex_paths = {e.path for e in entries}
+        self.assertIn(str(orig_a), lex_paths)
+        self.assertIn(str(link_b), lex_paths)
+
+        for payload in (
+            {"action": "remove_card", "model_type": "lora", "search_term": term_b},
+            {"action": "rename_card", "model_type": "lora", "search_term": term_b, "new_name": "alias_new"},
+            {"action": "remove_card", "model_type": "lora", "search_term": f"loras/group/test.pt {_sha256_file(link_b)}", "model_path": str(link_b)},
+            {"action": "rename_card", "model_type": "lora", "search_term": f"loras/group/test.pt {_sha256_file(link_b)}", "model_path": str(link_b), "new_name": "alias_new"},
+        ):
+            ret, targets = self._mock_js_action(payload)
+            self.assertEqual(ret, "Done", f"Expected Done for {payload}")
+            self.assertIn(link_b, targets)
+            self.assertNotIn(orig_a, targets)
+
+        # Remove B from Settings while symlink B STILL exists on disk -> MUST cancel and NEVER touch A
+        shared.opts.data["extra_lora_dirs"] = str(root_a)
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+
+        for op in ("remove_card", "rename_card"):
+            for payload in (
+                {"action": op, "model_type": "lora", "search_term": term_b, "new_name": "alias_new"},
+                {"action": op, "model_type": "lora", "search_term": f"loras/group/test.pt {_sha256_file(link_b)}", "model_path": str(link_b), "new_name": "alias_new"},
+            ):
+                ret, targets = self._mock_js_action(payload)
+                self.assertNotEqual(ret, "Done")
+                self.assertEqual(targets, [])
+
+        # Symlink target drift right before mutation MUST fail live verification
+        shared.opts.data["extra_lora_dirs"] = str(root_b)
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+        entry_b = model.resolve_model("lora", term_b, strict_hash=True, revalidate_disk=True).entry
+        self.assertIsNotNone(entry_b)
+        self.assertTrue(entry_b.is_symlink)
+        other_target = self._write_model_with_info(root_a, "group/other.pt", b"symlink-target-weights", 103)
+        link_b.unlink()
+        link_b.symlink_to(other_target)
+        ok_live, reason_live = model.verify_entry_identity_live(entry_b, "lora")
+        self.assertFalse(ok_live)
+        self.assertIn("target changed", reason_live.lower())
+
+    def test_c1_legacy_bare_name_and_hashless_replaced_file_rejected(self):
+        from modules import model_dirs, shared
+        from ch_lib import model
+
+        root_a = self.tmp / "driveA" / "loras"
+        root_b = self.tmp / "driveB" / "loras"
+        root_a.mkdir(parents=True)
+        root_b.mkdir(parents=True)
+        shared.opts.data["extra_lora_dirs"] = str(root_a)
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+
+        nested = self._write_model_with_info(root_a, "sub/legacy.pt", b"nested-legacy-data", 301)
+
+        # Legacy bare name `/legacy.pt` MUST NOT resolve to `sub/legacy.pt` via unique display_name
+        self.assertIsNone(model.get_model_path_by_search_term("lora", "/legacy.pt"))
+        for op in ("remove_card", "rename_card"):
+            ret, targets = self._mock_js_action({
+                "action": op,
+                "model_type": "lora",
+                "search_term": "/legacy.pt",
+                "new_name": "renamed_legacy",
+            })
+            self.assertNotEqual(ret, "Done")
+            self.assertEqual(targets, [])
+
+            ret_hint, targets_hint = self._mock_js_action({
+                "action": op,
+                "model_type": "lora",
+                "search_term": "/legacy.pt",
+                "model_path": str(root_b / "legacy.pt"),
+                "new_name": "renamed_legacy",
+            })
+            self.assertNotEqual(ret_hint, "Done")
+            self.assertEqual(targets_hint, [])
+
+        # Silently replaced file at same path: rejected both WITH hash and WITHOUT hash
+        changed = self._write_model_with_info(root_a, "group/changed.pt", b"original-v1", 302)
+        old_sha = _sha256_file(changed)
+        changed.write_bytes(b"replaced-v2-bytes")
+
+        for term in (f"/group/changed.pt {old_sha}", "/group/changed.pt"):
+            for op in ("remove_card", "rename_card"):
+                ret, targets = self._mock_js_action({
+                    "action": op,
+                    "model_type": "lora",
+                    "search_term": term,
+                    "model_path": str(changed),
+                    "new_name": "changed_renamed",
+                })
+                self.assertIn("hash_mismatch", ret)
+                self.assertEqual(targets, [])
+
+        # Hashless destructive card on a file without any sidecar hash MUST also refuse
+        no_info = root_a / "group" / "unhashed.pt"
+        no_info.write_bytes(b"unverified-model")
+        ret_unver, targets_unver = self._mock_js_action({
+            "action": "remove_card",
+            "model_type": "lora",
+            "search_term": "/group/unhashed.pt",
+            "model_path": str(no_info),
+        })
+        self.assertIn("unverified_identity", ret_unver)
+        self.assertEqual(targets_unver, [])
+        self.assertTrue(nested.is_file() and changed.is_file() and no_info.is_file())
+
+    def test_c1_shared_sidecar_preserved_when_same_stem_sibling_exists(self):
+        from modules import model_dirs, shared
+        from ch_lib import model
+
+        root_a = Path(model.folders["lora"])
+        shared_pt = self._write_model_with_info(root_a, "group/shared.pt", b"pt-weights", 401)
+        shared_st = root_a / "group" / "shared.safetensors"
+        shared_st.write_bytes(b"safetensors-weights")
+        shared_info = Path(model.get_model_info_paths(str(shared_pt))[0])
+        shared_preview = root_a / "group" / "shared.preview.png"
+        shared_preview.write_bytes(b"PNG")
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+
+        self.assertTrue(model.has_sibling_model_same_stem(str(shared_pt)))
+        self.assertEqual(model.get_model_files_from_model_path(str(shared_pt)), [str(shared_pt)])
+
+        for op in ("remove_card", "rename_card"):
+            ret, targets = self._mock_js_action({
+                "action": op,
+                "model_type": "lora",
+                "search_term": f"/group/shared.pt {_sha256_file(shared_pt)}",
+                "model_path": str(shared_pt),
+                "new_name": "shared_renamed",
+            })
+            self.assertEqual(ret, "Done")
+            self.assertEqual(targets, [shared_pt])
+            self.assertNotIn(shared_info, targets)
+            self.assertNotIn(shared_preview, targets)
+
+        # Once sibling is gone, sidecar and preview are included normally
+        shared_st.unlink()
+        self.assertFalse(model.has_sibling_model_same_stem(str(shared_pt)))
+        ret_alone, targets_alone = self._mock_js_action({
+            "action": "remove_card",
+            "model_type": "lora",
+            "search_term": f"/group/shared.pt {_sha256_file(shared_pt)}",
+            "model_path": str(shared_pt),
+        })
+        self.assertEqual(ret_alone, "Done")
+        self.assertIn(shared_pt, targets_alone)
+        self.assertIn(shared_info, targets_alone)
+        self.assertIn(shared_preview, targets_alone)
+
+    def test_c1_duplicate_survivor_check_and_card_root_path_info(self):
+        from modules import model_dirs, shared
+        from ch_lib import duplicate_check
+
+        root_a = self.tmp / "driveA" / "loras"
+        root_b = self.tmp / "driveB" / "loras"
+        root_a.mkdir(parents=True)
+        root_b.mkdir(parents=True)
+        shared.opts.data["extra_lora_dirs"] = f"{root_a}\n{root_b}"
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+
+        copy_a = self._write_model_with_info(root_a, "group/copyA.pt", b"identical-duplicate-body", 501)
+        copy_b = self._write_model_with_info(root_b, "group/copyB.pt", b"identical-duplicate-body", 502)
+
+        html_out = duplicate_check.scan_for_dups(["lora"], cached_hash=False, progress=lambda *a, **kw: None)
+        self.assertEqual(html_out.count("remove_dup_card("), 2)
+        self.assertIn(str(root_a), html_out)
+        self.assertIn(str(copy_a), html_out)
+        self.assertIn(str(root_b), html_out)
+        self.assertIn(str(copy_b), html_out)
+
+        full = list(duplicate_check.gather_model_data(["lora"], cached_hash=False))[-1]
+        dups = duplicate_check.check_for_dups(full)["lora"]
+        pair = dups[_sha256_file(copy_a).upper()]
+        term_a = next(r["search_term"] for r in pair if r["model_path"] == str(copy_a))
+
+        # While copyB still survives in active root B -> permitted
+        ret_ok, targets_ok = self._mock_js_action({
+            "action": "remove_card",
+            "model_type": "lora",
+            "search_term": term_a,
+        })
+        self.assertEqual(ret_ok, "Done")
+        self.assertIn(copy_a, targets_ok)
+
+        # Remove root B from Settings -> no surviving cataloged copy -> MUST CANCEL
+        shared.opts.data["extra_lora_dirs"] = str(root_a)
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+        ret_missing, targets_missing = self._mock_js_action({
+            "action": "remove_card",
+            "model_type": "lora",
+            "search_term": term_a,
+        })
+        self.assertIn("no_duplicate_survivor", ret_missing)
+        self.assertEqual(targets_missing, [])
+
+        # Restore root B, but replace copyB with a symlink pointing to copyA -> NOT a surviving physical copy!
+        shared.opts.data["extra_lora_dirs"] = f"{root_a}\n{root_b}"
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+        copy_b.unlink()
+        copy_b.symlink_to(copy_a)
+        ret_sym, targets_sym = self._mock_js_action({
+            "action": "remove_card",
+            "model_type": "lora",
+            "search_term": term_a,
+        })
+        self.assertIn("no_duplicate_survivor", ret_sym)
+        self.assertEqual(targets_sym, [])
+
+        # Restore real copyB with DIFFERENT bytes -> hash no longer matches -> MUST CANCEL
+        copy_b.unlink()
+        copy_b.write_bytes(b"different-content-now")
+        ret_diff, targets_diff = self._mock_js_action({
+            "action": "remove_card",
+            "model_type": "lora",
+            "search_term": term_a,
+        })
+        self.assertIn("no_duplicate_survivor", ret_diff)
+        self.assertEqual(targets_diff, [])
+
+    def test_c1_category_organizer_never_overwrites_existing_destination(self):
+        from ch_lib import civitai, model
+
+        root = Path(model.folders["lora"])
+        tag = next(iter(k for k in sorted(civitai.MODEL_CATEGORIES) if k not in str(root) and "/" not in k))
+        src = self._write_model_with_info(root, "example.pt", b"alpha-bytes", 601)
+        dst = self._write_model_with_info(root, f"{tag}/example.pt", b"beta-different-bytes", 602)
+
+        with patch.object(civitai, "civitai_get", return_value={"tags": [tag]}), \
+             patch.object(os, "rename") as mock_rename:
+            returned = civitai.move_model_to_subfolder(str(src), {"modelId": 601})
+
+        self.assertFalse(mock_rename.called)
+        self.assertEqual(returned, str(src))
+        self.assertEqual(src.read_bytes(), b"alpha-bytes")
+        self.assertEqual(dst.read_bytes(), b"beta-different-bytes")
+
+        # When destination does NOT exist, move succeeds cleanly
+        dst.unlink()
+        with patch.object(civitai, "civitai_get", return_value={"tags": [tag]}):
+            moved = civitai.move_model_to_subfolder(str(src), {"modelId": 601})
+        self.assertEqual(moved, str(dst))
+        self.assertTrue(dst.is_file())
+        self.assertEqual(dst.read_bytes(), b"alpha-bytes")
+        self.assertFalse(src.exists())
+
 
 class TestAuditC2HashCacheAndDuplicates(CivitaiHelperBaseTest):
     """C2: Isolated hash cache keys, exact size/mtime_ns validation, model_type, real recompute."""
@@ -863,6 +1154,58 @@ class TestAuditC2HashCacheAndDuplicates(CivitaiHelperBaseTest):
         # cached_hash=False MUST bypass BOTH metadata hash and poisoned cache -> true disk recompute
         recalc = list(duplicate_check.get_hash(str(second), {"hashes": {"SHA256": "0" * 64}}, "lora", cached_hash=False))[-1]
         self.assertEqual(recalc.lower(), _sha256_file(second))
+
+    def test_c2_no_hashing_yields_none_zero_false_duplicates_and_refuses_dup_delete(self):
+        from modules import model_dirs, shared
+        from ch_lib import duplicate_check
+
+        root_a = self.tmp / "driveA" / "loras"
+        root_b = self.tmp / "driveB" / "loras"
+        root_a.mkdir(parents=True)
+        root_b.mkdir(parents=True)
+        shared.opts.data["extra_lora_dirs"] = f"{root_a}\n{root_b}"
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+
+        one = self._write_model_with_info(root_a, "apple.pt", b"apple-distinct-1", 701)
+        two = self._write_model_with_info(root_b, "orange.pt", b"orange-distinct-2", 702)
+        same_a = self._write_model_with_info(root_a, "twinA.pt", b"twin-bytes", 703)
+        same_b = self._write_model_with_info(root_b, "twinB.pt", b"twin-bytes", 704)
+
+        with patch.object(shared.cmd_opts, "no_hashing", True):
+            # get_hash MUST yield None (never coerce to "")
+            h_one = list(duplicate_check.get_hash(str(one), {}, "lora", cached_hash=False))[-1]
+            self.assertIsNone(h_one)
+
+            # gather_model_data + check_for_dups MUST exclude unverified None hashes -> zero groups
+            gathered = list(duplicate_check.gather_model_data(["lora"], cached_hash=False))[-1]
+            self.assertEqual(len(gathered["lora"]), 4)
+            self.assertTrue(all(e["hash"] is None for e in gathered["lora"]))
+            self.assertEqual(duplicate_check.check_for_dups(gathered)["lora"], {})
+            self.assertEqual(duplicate_check.count_unverified_models(gathered)["lora"], 4)
+
+            # scan_for_dups HTML MUST emit 0 duplicate cards and report 4 unverified files
+            html_out = duplicate_check.scan_for_dups(["lora"], cached_hash=False, progress=lambda *a, **kw: None)
+            self.assertEqual(html_out.count("remove_dup_card("), 0)
+            self.assertIn("Could not verify 4 lora file(s)", html_out)
+
+            # Even with a valid pre-computed duplicate search_term, duplicate deletion MUST be refused under --no-hashing
+            dup_term = duplicate_check.make_search_term(
+                "lora",
+                str(same_a),
+                _sha256_file(same_a),
+                model_folder=str(root_a),
+                duplicate_mode=True,
+            )
+            ret, targets = self._mock_js_action({
+                "action": "remove_card",
+                "model_type": "lora",
+                "search_term": dup_term,
+                "duplicate_delete": True,
+            })
+            self.assertIn("hashing_disabled", ret)
+            self.assertEqual(targets, [])
+
+        self.assertTrue(one.is_file() and two.is_file() and same_a.is_file() and same_b.is_file())
 
 
 class TestAuditC3StartupLoopsUnresponsiveAndSft(CivitaiHelperBaseTest):
@@ -1051,6 +1394,154 @@ class TestAuditC3StartupLoopsUnresponsiveAndSft(CivitaiHelperBaseTest):
         self.assertIn("test.sft", names)
         self.assertEqual(model.get_model_path_by_type_and_name("lora", "test.sft"), str(sft_file))
 
+    def test_c3_partial_in_memory_preload_still_scans_on_first_focus_and_finds_sft(self):
+        import gradio as gr
+        from modules import model_dirs, sd_models, shared
+        from ch_lib import sections
+
+        base = Path(self.models_dir / "Stable-diffusion")
+        extra = self.tmp / "second" / "extra"
+        extra.mkdir(parents=True)
+        mem_ckpt = base / "mem.safetensors"
+        mem_ckpt.write_bytes(b"mem-ckpt")
+        extra_sft = extra / "new.sft"
+        extra_sft.write_bytes(b"extra-sft")
+
+        shared.opts.data["extra_ckpt_dirs"] = str(extra)
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+        sd_models.checkpoints_list.clear()
+        sd_models.checkpoints_list[mem_ckpt.name] = types.SimpleNamespace(
+            filename=str(mem_ckpt),
+            _realpath=str(mem_ckpt),
+        )
+
+        # UI build must not scan disk AND must keep model_list_loaded=False despite partial preload
+        with patch.object(os, "scandir", side_effect=AssertionError("must not call scandir during UI build")):
+            with gr.Blocks(analytics_enabled=False) as demo:
+                sections.get_model_info_by_url_section()
+
+        focus_binding = next(
+            b for b in demo.fns.values() if getattr(b.fn, "__name__", "") == "lazy_load_model_names"
+        )
+        initial_choices = focus_binding.inputs[-2].choices
+        initial_loaded = focus_binding.inputs[-1].value
+        self.assertEqual([c[0] for c in initial_choices], ["mem.safetensors"])
+        self.assertFalse(initial_loaded)
+
+        # First focus completes full catalog scan and discovers new.sft without Refresh
+        upd, loaded_after = focus_binding.fn("ckp", False, None, initial_loaded)
+        self.assertTrue(loaded_after)
+        self.assertEqual({c[0] for c in upd.choices}, {"mem.safetensors", "new.sft"})
+
+        # Second focus is a no-op once full scan completed
+        with patch.object(os, "scandir", side_effect=AssertionError("must not rescan once loaded")):
+            upd2, loaded_after2 = focus_binding.fn("ckp", False, None, loaded_after)
+        self.assertTrue(loaded_after2)
+        self.assertIsInstance(upd2, dict)
+
+    def test_c3_post_scan_realpath_and_sidecar_isfile_isolated_inside_timeout_worker(self):
+        from modules import catalog_scan, model_dirs, shared
+        from ch_lib import civitai
+
+        base = Path(self.models_dir / "Stable-diffusion")
+        extra = self.tmp / "slow_post_scan"
+        extra.mkdir(parents=True)
+        healthy = base / "healthy.safetensors"
+        healthy.write_bytes(b"healthy")
+        slow_sft = extra / "slow.sft"
+        slow_sft.write_bytes(b"slow-sft")
+
+        shared.opts.data["extra_ckpt_dirs"] = str(extra)
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+        catalog_scan.reset_all_state()
+
+        # 1) Unfiltered scan MUST skip sidecar .civitai.info isfile checks completely
+        orig_isfile = os.path.isfile
+        sidecar_target = str(slow_sft.with_suffix(".civitai.info"))
+        sidecar_visits = []
+
+        def spy_isfile(p):
+            if str(p) == sidecar_target:
+                sidecar_visits.append(threading.current_thread().name)
+            return orig_isfile(p)
+
+        with patch.object(os.path, "isfile", side_effect=spy_isfile):
+            entries = civitai._filter_catalog_entries("ckp", {}, stall_timeout=0.08)
+        self.assertEqual(sidecar_visits, [])
+        self.assertEqual({e.path for e in entries}, {str(healthy), str(slow_sft)})
+
+        # 2) Slow realpath on slow.sft runs strictly off MainThread and is bounded by stall_timeout
+        extra_rp = self.tmp / "slow_post_scan_rp"
+        extra_rp.mkdir(parents=True)
+        slow_rp_sft = extra_rp / "slow_rp.sft"
+        slow_rp_sft.write_bytes(b"slow-rp-sft")
+        shared.opts.data["extra_ckpt_dirs"] = str(extra_rp)
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+        catalog_scan.reset_all_state()
+
+        orig_realpath = os.path.realpath
+        rp_threads = []
+        rp_release = threading.Event()
+
+        def slow_realpath(p, *a, **kw):
+            if str(p) == str(slow_rp_sft):
+                rp_threads.append(threading.current_thread().name)
+                if threading.current_thread() is threading.main_thread():
+                    raise AssertionError("realpath must not run on MainThread")
+                rp_release.wait(timeout=2.0)
+            return orig_realpath(p, *a, **kw)
+
+        try:
+            with patch.object(os.path, "realpath", side_effect=slow_realpath):
+                t0 = time.monotonic()
+                entries_rp = civitai._filter_catalog_entries("ckp", {}, stall_timeout=0.06)
+                elapsed_rp = time.monotonic() - t0
+        finally:
+            rp_release.set()
+
+        self.assertTrue(rp_threads)
+        self.assertNotIn("MainThread", rp_threads)
+        self.assertLess(elapsed_rp, 0.8)
+        self.assertEqual({e.path for e in entries_rp}, {str(healthy)})
+
+        # 3) Filtered scan (empty_info_only=True) runs sidecar isfile strictly off MainThread and bounds hangs
+        extra_isfile = self.tmp / "slow_post_scan_isfile"
+        extra_isfile.mkdir(parents=True)
+        slow_isfile_sft = extra_isfile / "slow_isfile.sft"
+        slow_isfile_sft.write_bytes(b"slow-isfile-sft")
+        slow_isfile_sidecar = str(slow_isfile_sft.with_suffix(".civitai.info"))
+        shared.opts.data["extra_ckpt_dirs"] = str(extra_isfile)
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+        catalog_scan.reset_all_state()
+
+        isfile_threads = []
+        isfile_release = threading.Event()
+
+        def slow_isfile(p):
+            if str(p) == slow_isfile_sidecar:
+                isfile_threads.append(threading.current_thread().name)
+                if threading.current_thread() is threading.main_thread():
+                    raise AssertionError("sidecar isfile must not run on MainThread")
+                isfile_release.wait(timeout=2.0)
+            return orig_isfile(p)
+
+        try:
+            with patch.object(os.path, "isfile", side_effect=slow_isfile):
+                t0 = time.monotonic()
+                entries_filt = civitai._filter_catalog_entries(
+                    "ckp",
+                    {"empty_info_only": True},
+                    stall_timeout=0.06,
+                )
+                elapsed_filt = time.monotonic() - t0
+        finally:
+            isfile_release.set()
+
+        self.assertTrue(isfile_threads)
+        self.assertNotIn("MainThread", isfile_threads)
+        self.assertLess(elapsed_filt, 0.8)
+        self.assertEqual({e.path for e in entries_filt}, {str(healthy)})
+
 
 class TestAuditC4BrowserFixes(CivitaiHelperBaseTest):
     """C4: Gradio 6 4-output validation on error, cursor reset on new search, URL encoding."""
@@ -1157,6 +1648,106 @@ class TestAuditC4BrowserFixes(CivitaiHelperBaseTest):
         self.assertEqual(parsed["baseModels"], ["SDXL 1.0", "Flux.1 D"])
         self.assertNotIn("empty", parsed)
         self.assertNotIn("none_val", parsed)
+
+    def test_c4_real_gradio6_session_state_pagination_network_errors_and_503_cap(self):
+        import asyncio
+        import requests
+        from gradio.state_holder import SessionState
+        from gradio.route_utils import prepare_event_data
+        from gradio.data_classes import PredictBodyInternal
+        from browser import browser as br
+        from ch_lib import civitai, downloader
+
+        demo = br.civitai_search()
+        state = SessionState(demo)
+        functions = [
+            (i, v)
+            for i, v in demo.fns.items()
+            if getattr(v.fn, "__name__", "") == "perform_search"
+        ]
+        self.assertEqual(len(functions), 3)
+
+        calls = []
+
+        async def hit(btn_idx: int, term: str):
+            fn_index, fn = functions[btn_idx]
+            tid = fn.targets[0][0]
+            args = [None, term, "", "AllTime", "Newest", [], [], False]
+            body = PredictBodyInternal(data=args, trigger_id=tid, fn_index=fn_index, session_hash="local")
+            event = prepare_event_data(state.blocks_config, body)
+            res = await demo.process_api(fn_index, args, state=state, event_data=event, session_hash="local")
+            return res, state[fn.inputs[0]._id]
+
+        def fake_get(url):
+            calls.append(url)
+            key = "A" if ("query=A" in url or "/A" in url) else "B"
+            return {
+                "items": [],
+                "metadata": {} if "/p2/" in url else {"nextPage": f"https://example.invalid/p2/{key}"},
+            }
+
+        async def scenario():
+            # Real Gradio 6.33 SessionState: Search A -> Search B -> Next -> Prev -> Next
+            with patch.object(civitai, "civitai_get", side_effect=fake_get):
+                res_a, st_a = await hit(0, "A")
+                self.assertEqual(len(res_a["data"]), 4)
+                self.assertEqual(st_a["current_page"], 0)
+                self.assertIn("query=A", calls[-1])
+
+                res_b, st_b = await hit(0, "B")
+                self.assertEqual(len(res_b["data"]), 4)
+                self.assertEqual(st_b["current_page"], 0)
+                self.assertIn("query=B", calls[-1])
+
+                # Next MUST advance to page 1 of B even though Gradio replaced the button instance in SessionState
+                res_next, st_next = await hit(2, "B")
+                self.assertEqual(len(res_next["data"]), 4)
+                self.assertEqual(st_next["current_page"], 1)
+                self.assertEqual(calls[-1], "https://example.invalid/p2/B")
+
+                # Prev MUST step back to page 0 of B
+                res_prev, st_prev = await hit(1, "B")
+                self.assertEqual(len(res_prev["data"]), 4)
+                self.assertEqual(st_prev["current_page"], 0)
+                self.assertIn("query=B", calls[-1])
+
+                # Next again advances back to page 1 of B
+                res_next2, st_next2 = await hit(2, "B")
+                self.assertEqual(len(res_next2["data"]), 4)
+                self.assertEqual(st_next2["current_page"], 1)
+                self.assertEqual(calls[-1], "https://example.invalid/p2/B")
+
+            # Timeout, ConnectionError, and generic RequestException MUST be caught and yield 4 valid outputs
+            for exc in (
+                requests.exceptions.Timeout("simulated timeout"),
+                requests.exceptions.ConnectionError("simulated disconnect"),
+                requests.exceptions.RequestException("simulated generic error"),
+            ):
+                with patch("requests.get", side_effect=exc):
+                    res_err, st_err = await hit(0, "A")
+                    self.assertEqual(len(res_err["data"]), 4)
+                    self.assertEqual(st_err["current_page"], 0)
+
+                # Also verify Browser itself catches exceptions if civitai_get raises directly
+                with patch.object(civitai, "civitai_get", side_effect=exc):
+                    res_err2, st_err2 = await hit(0, "A")
+                    self.assertEqual(len(res_err2["data"]), 4)
+                    self.assertEqual(st_err2["current_page"], 0)
+
+            # Persistent 503 MUST cap retry attempts and total backoff sleep tightly for Browser
+            fake_503 = types.SimpleNamespace(ok=False, reason="Service Unavailable", status_code=503)
+            with patch("requests.get", return_value=fake_503) as mock_req, \
+                 patch("ch_lib.downloader.time.sleep") as mock_sleep:
+                res_503, st_503 = await hit(0, "A")
+                self.assertEqual(len(res_503["data"]), 4)
+                self.assertEqual(st_503["current_page"], 0)
+                self.assertEqual(mock_req.call_count, downloader.BROWSER_MAX_RETRIES + 1)
+                self.assertLessEqual(mock_req.call_count, 5)
+                total_sleep = sum(c.args[0] for c in mock_sleep.call_args_list if c.args)
+                self.assertLessEqual(total_sleep, downloader.BROWSER_MAX_BACKOFF_SECONDS)
+                self.assertLess(total_sleep, 30)
+
+        asyncio.run(scenario())
 
 
 if __name__ == "__main__":

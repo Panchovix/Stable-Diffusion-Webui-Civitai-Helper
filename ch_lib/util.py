@@ -142,8 +142,29 @@ def dedent(text:str) -> str:
     return textwrap.dedent(text)
 
 
+_VALID_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def is_valid_sha256(value: str | None) -> bool:
+    """Return True only when `value` is a non-empty 64-character hex SHA256 digest."""
+    return isinstance(value, str) and bool(_VALID_SHA256_RE.fullmatch(value.strip()))
+
+
+def is_hashing_disabled() -> bool:
+    """Return True when WebUI was launched with `--no-hashing`."""
+    return bool(getattr(getattr(shared, "cmd_opts", None), "no_hashing", False))
+
+
+def lexical_file_path(path: str) -> str:
+    """Return a normalized absolute lexical path WITHOUT collapsing symlinks."""
+    if not path:
+        return ""
+    raw = os.fspath(path)
+    return os.path.normcase(os.path.normpath(os.path.abspath(raw)))
+
+
 def canonical_file_path(path: str) -> str:
-    """Return a normalized canonical realpath suitable for identity and cache keys."""
+    """Return a normalized canonical realpath suitable for target/cache keys."""
     if not path:
         return ""
     raw = os.fspath(path)
@@ -155,11 +176,11 @@ def canonical_file_path(path: str) -> str:
 
 
 def make_canonical_id(path: str, *, is_canonical: bool = False) -> str:
-    """Return a stable canonical per-file identifier (`chid:<24-hex>`)."""
-    canon = path if is_canonical else canonical_file_path(path)
-    if not canon:
+    """Return a stable lexical per-entry identifier (`chid:<24-hex>`) without collapsing symlinks."""
+    lex = path if is_canonical else lexical_file_path(path)
+    if not lex:
         return ""
-    digest = hashlib.sha256(canon.encode("utf-8", errors="surrogateescape")).hexdigest()[:24]
+    digest = hashlib.sha256(lex.encode("utf-8", errors="surrogateescape")).hexdigest()[:24]
     return f"chid:{digest}"
 
 
@@ -416,7 +437,9 @@ def scan_folders_safe(
     follow_symlinks: bool = True,
     stall_timeout: float | None = None,
     prune_others: bool = True,
-) -> list[tuple[str, list[str]]]:
+    entry_builder=None,
+    task_key_extra=None,
+) -> list[tuple[str, list]]:
     """Scan model folders using reForge's bounded catalog_scan when available, or cycle-safe scandir fallback."""
     if not folders:
         return []
@@ -437,17 +460,25 @@ def scan_folders_safe(
         if not ordered_raw:
             return []
 
+        scan_kwargs = {
+            "allowed_extensions": allowed_extensions,
+            "include_dirs": include_dirs,
+            "follow_symlinks": follow_symlinks,
+            "stall_timeout": stall_timeout,
+            "warn_unavailable": False,
+            "prune_others": prune_others,
+        }
+        if entry_builder is not None:
+            scan_kwargs["entry_builder"] = entry_builder
+        if task_key_extra is not None:
+            scan_kwargs["task_key_extra"] = task_key_extra
+
         scan_results = catalog_scan.scan_file_origins(
             scope,
             ordered_raw,
-            allowed_extensions=allowed_extensions,
-            include_dirs=include_dirs,
-            follow_symlinks=follow_symlinks,
-            stall_timeout=stall_timeout,
-            warn_unavailable=False,
-            prune_others=prune_others,
+            **scan_kwargs,
         )
-        out: list[tuple[str, list[str]]] = []
+        out: list[tuple[str, list]] = []
         for res in scan_results:
             raw_folder = norm_to_raw.get(res.origin, res.origin)
             if res.status in ("ok", "partial_error"):
@@ -458,21 +489,61 @@ def scan_folders_safe(
                 printD(f"Skipping origin {raw_folder} ({res.status}/{res.code}): {res.detail}")
         return out
 
+    import threading
+
     out = []
-    seen_real: set[str] = set()
+    seen_lex: set[str] = set()
     for folder in folders:
         if not folder:
             continue
-        canon = canonical_file_path(folder)
-        if canon in seen_real:
+        lex = lexical_file_path(folder)
+        if lex in seen_lex:
             continue
-        seen_real.add(canon)
-        items, errors = walk_dir_safe(
-            folder,
-            allowed_extensions=allowed_extensions,
-            include_dirs=include_dirs,
-            follow_symlinks=follow_symlinks,
-        )
+        seen_lex.add(lex)
+
+        def _run_fallback(target_folder=folder):
+            raw_items, errs = walk_dir_safe(
+                target_folder,
+                allowed_extensions=allowed_extensions,
+                include_dirs=include_dirs,
+                follow_symlinks=follow_symlinks,
+            )
+            if entry_builder is None:
+                return raw_items, errs
+            root_real = canonical_file_path(target_folder)
+            built_items = []
+            for raw_item in raw_items:
+                try:
+                    built = entry_builder(target_folder, raw_item, lambda: None, root_real)
+                except OSError as exc:
+                    errs.append((str(raw_item), str(exc)))
+                    continue
+                if built is not None:
+                    built_items.append(built)
+            return built_items, errs
+
+        if stall_timeout is not None or entry_builder is not None:
+            box: dict = {}
+
+            def _worker():
+                try:
+                    box["res"] = _run_fallback()
+                except Exception as exc:
+                    box["err"] = exc
+
+            t = threading.Thread(target=_worker, name=f"ch-fallback-scan-{scope}", daemon=True)
+            t.start()
+            t.join(timeout=stall_timeout)
+            if t.is_alive():
+                printD(f"Fallback scan timed out after {stall_timeout}s on {folder}")
+                continue
+            if "err" in box:
+                printD(f"Fallback scan failed on {folder}: {box['err']}")
+                continue
+            items, errors = box.get("res", ([], []))
+        else:
+            items, errors = _run_fallback()
+
         for failed_path, detail in errors:
             printD(f"Skipping unreadable path {failed_path}: {detail}")
         out.append((folder, items))

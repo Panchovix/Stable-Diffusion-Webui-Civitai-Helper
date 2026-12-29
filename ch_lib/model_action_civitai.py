@@ -146,7 +146,7 @@ def scan_model(scan_model_types, refetch_old, organize_models=False, progress=gr
         model_types = [scan_model_types]
 
     models = []
-    seen_realpaths = set()
+    seen_lexical = set()
     for model_type in model.folders:
         if model_type not in model_types:
             continue
@@ -161,10 +161,10 @@ def scan_model(scan_model_types, refetch_old, organize_models=False, progress=gr
         ):
             util.printD(f"Scanning path: {model_folder}")
             for filepath in files:
-                real = util.canonical_file_path(filepath)
-                if real in seen_realpaths:
+                lex = util.lexical_file_path(filepath)
+                if lex in seen_lexical:
                     continue
-                seen_realpaths.add(real)
+                seen_lexical.add(lex)
 
                 models.append((filepath, model_type))
 

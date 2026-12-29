@@ -43,8 +43,9 @@ def scan_for_dups(scan_model_types, cached_hash, progress=gr.Progress()):
     models = result
 
     dups = check_for_dups(models)
+    unverified_counts = count_unverified_models(models)
 
-    output = create_dups_html(dups)
+    output = create_dups_html(dups, unverified_counts=unverified_counts)
 
     return f"<section class=extra-network-cards>{output}</section>"
 
@@ -59,7 +60,7 @@ def gather_model_data(model_types, cached_hash):
             continue
 
         combined = []
-        seen_realpaths = set()
+        seen_lexical = set()
         for model_folder in model.get_model_folders(model_type, include_lycoris=False):
             result = []
             for result in scan_dir(model_folder, model_type, cached_hash):
@@ -67,13 +68,10 @@ def gather_model_data(model_types, cached_hash):
 
             if isinstance(result, list):
                 for entry in result:
-                    try:
-                        real = os.path.realpath(entry["model_path"])
-                    except OSError:
-                        real = os.path.abspath(entry["model_path"])
-                    if real in seen_realpaths:
+                    lex = util.lexical_file_path(entry["model_path"])
+                    if not lex or lex in seen_lexical:
                         continue
-                    seen_realpaths.add(real)
+                    seen_lexical.add(lex)
                     combined.append(entry)
 
         models[model_type] = combined
@@ -173,18 +171,20 @@ def parse_metadata(model_folder, root, filename, suffix, model_type, cached_hash
 
     for result in get_hash(model_path, model_file, model_type, cached_hash):
         yield result
-    sha256 = result
+    sha256 = result if util.is_valid_sha256(result) else None
 
     subpath = _relative_subpath(model_path, model_folder)
     metadata = {
         "model_name": model_name,
         "civitai_name": model_info["model"]["name"],
         "description": description,
+        "root": model_folder,
         "model_path": model_path,
         "canonical_id": util.make_canonical_id(model_path),
         "subpath": subpath,
         "model_type": model_type,
         "hash": sha256,
+        "hash_verified": sha256 is not None,
         "search_term": make_search_term(model_type, model_path, sha256, model_folder=model_folder)
     }
 
@@ -195,21 +195,23 @@ def get_hash(model_path, model_file, model_type, cached_hash):
     """
         Get or calculate hash of `model_path/model_file`.
         When `cached_hash` is False, bypasses both metadata and disk hash caches for a true recompute.
+        Returns a valid uppercase 64-hex SHA256 string, or None when hashing is unavailable/unverified.
     """
 
     sha256 = None
     if cached_hash:
         try:
-            sha256 = model_file["hashes"]["SHA256"].upper()
-
-        except (KeyError, ValueError):
+            raw_cached = model_file["hashes"]["SHA256"]
+            if util.is_valid_sha256(raw_cached):
+                sha256 = raw_cached.strip().upper()
+        except (KeyError, ValueError, TypeError, AttributeError):
             pass
 
         if sha256:
             yield sha256
             return
 
-        util.printD(f"No sha256 hash in metadata for {model_file}. \
+        util.printD(f"No valid sha256 hash in metadata for {model_file}. \
                 \n\tGenerating one. This will be slower")
 
     model_hash_type = {
@@ -229,36 +231,56 @@ def get_hash(model_path, model_file, model_type, cached_hash):
     ):
         yield result
 
-    sha256 = result.upper() if result else ""
+    sha256 = result.strip().upper() if util.is_valid_sha256(result) else None
 
     yield sha256
 
 
-def make_search_term(model_type, model_path, sha256, model_folder=None):
-    """ Format canonical search term embedding stable canonical ID while keeping sha256 as last token. """
+def make_search_term(model_type, model_path, sha256, model_folder=None, *, duplicate_mode=False):
+    """ Format canonical search term embedding stable lexical ID while keeping valid sha256 as last token. """
 
     folder = model_folder or model.folders[model_type]
     subpath = _relative_subpath(model_path, folder)
     canonical_id = util.make_canonical_id(model_path)
-    sha256 = (sha256 or "").lower()
+    clean_sha = sha256.strip().lower() if util.is_valid_sha256(sha256) else ""
 
     if model_type == "hyper":
         snippet = subpath.split(".")
         if len(snippet) > 1:
             snippet.pop()
         subpath = ".".join(snippet)
+        if duplicate_mode and clean_sha:
+            return f"{canonical_id} {subpath} chdup {clean_sha}" if canonical_id else f"{subpath} chdup {clean_sha}"
         return f"{canonical_id} {subpath}" if canonical_id else f"{subpath}"
 
-    # Canonical ID first, subpath middle, lowercase sha256 last (matches remove_dup_card & verification)
-    if canonical_id:
-        return f"{canonical_id} {subpath} {sha256}"
-    return f"{subpath} {sha256}"
+    # Canonical ID first, subpath middle, optional chdup marker, lowercase sha256 last
+    parts = [p for p in (canonical_id, subpath) if p]
+    if duplicate_mode and clean_sha:
+        parts.append("chdup")
+    if clean_sha:
+        parts.append(clean_sha)
+    return " ".join(parts)
+
+
+def count_unverified_models(models):
+    """Count scanned models per model_type lacking a valid non-empty 64-hex SHA256 hash."""
+    unverified = {}
+    if not isinstance(models, dict):
+        return unverified
+    for model_type, models_of_type in models.items():
+        unverified[model_type] = sum(
+            1
+            for entry in (models_of_type or [])
+            if not util.is_valid_sha256(entry.get("hash"))
+        )
+    return unverified
 
 
 def check_for_dups(models):
     """
-        returns all models that share the a stored
-        sha256 hash with another model
+        Returns all models that share a valid verified sha256 hash with at least
+        one other physically distinct model file. Unhashed/unverified entries are
+        strictly excluded from duplicate groups.
     """
 
     scanned = {}
@@ -268,7 +290,10 @@ def check_for_dups(models):
         scanned[model_type] = {}
         scanned_type = scanned[model_type]
         for model_data in models_of_type:
-            sha256 = model_data["hash"]
+            raw_hash = model_data.get("hash")
+            if not util.is_valid_sha256(raw_hash):
+                continue
+            sha256 = raw_hash.strip().upper()
 
             if model_type == "lycoris":
                 if is_lycoris_lora(model_data, scanned):
@@ -282,9 +307,32 @@ def check_for_dups(models):
 
     for model_type, models_of_type in scanned.items():
         dups_of_type = dups[model_type] = {}
-        for key, model_data in models_of_type.items():
-            if len(model_data) > 1:
-                dups_of_type[key] = model_data
+        for key, group_entries in models_of_type.items():
+            if len(group_entries) < 2:
+                continue
+            # Require at least 2 distinct physical targets so a symlink to a file
+            # is never paired as a duplicate content copy of its own target.
+            distinct_targets = {
+                util.canonical_file_path(entry["model_path"])
+                for entry in group_entries
+                if entry.get("model_path")
+            }
+            if len(distinct_targets) < 2:
+                continue
+            dups_of_type[key] = [
+                {
+                    **entry,
+                    "hash": key,
+                    "search_term": make_search_term(
+                        model_type,
+                        entry["model_path"],
+                        key,
+                        model_folder=entry.get("root"),
+                        duplicate_mode=True,
+                    ),
+                }
+                for entry in group_entries
+            ]
 
     return dups
 
@@ -308,40 +356,64 @@ def get_preview(model_path):
     )
 
 
+def _escape_js_attr(value: str) -> str:
+    escaped = (
+        (value or "")
+        .replace("\\", "\\\\")
+        .replace("'", "\\'")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+    )
+    return html.escape(escaped, quote=True).replace("&#x27;", "'")
+
+
 def make_model_card(model_data):
-    """ Creates the HTML for a single model card """
+    """ Creates the HTML for a single model card including root and full path info """
 
     card_t = templates.duplicate_card
 
-    bg_image = get_preview(model_data["model_path"])
+    model_path = model_data.get("model_path", "")
+    root_path = model_data.get("root") or os.path.dirname(model_path)
+    bg_image = get_preview(model_path)
     style = "font-size:100%"
-    model_name = model_data["model_name"]
-    subpath = model_data["subpath"].replace("\\", "\\\\").replace("'", "\\'")
+    model_name = html.escape(model_data["model_name"])
+    subpath = model_data.get("subpath", "")
+    hover_text = f"Root: {root_path} | Path: {model_path}"
     description = html.escape(model_data["description"])
-    search_term = model_data["search_term"].replace("\\", "\\\\").replace("'", "\\'")
-    model_type = model_data["model_type"]
+    search_term_js = _escape_js_attr(model_data["search_term"])
+    model_path_js = _escape_js_attr(model_path)
+    root_path_js = _escape_js_attr(root_path)
+    hover_path_js = _escape_js_attr(hover_text)
+    model_path_html = html.escape(model_path)
+    root_path_html = html.escape(root_path)
+    model_type = html.escape(model_data["model_type"])
 
     util.printD(subpath)
 
     card = card_t.substitute(
         style=style,
         name=model_name,
-        path=subpath,
+        path=hover_path_js,
+        model_path_js=model_path_js,
+        root_path_js=root_path_js,
+        model_path_html=model_path_html,
+        root_path_html=root_path_html,
         background_image=bg_image,
         description=description,
-        search_term=search_term,
+        search_term=search_term_js,
         model_type=model_type
     )
 
     return card
 
 
-def create_dups_html(dups):
-    """ creates an HTML snippet containing duplicate models """
+def create_dups_html(dups, unverified_counts=None):
+    """ creates an HTML snippet containing duplicate models and unverified file counts """
 
     article_t = templates.duplicate_article
     row_t = templates.duplicate_row
     column_t = templates.duplicate_column
+    unverified_map = unverified_counts or {}
 
     articles = []
 
@@ -368,21 +440,35 @@ def create_dups_html(dups):
 
             rows.append(
                 row_t.substitute(
-                    civitai_name=civitai_name,
+                    civitai_name=html.escape(civitai_name),
                     hash=sha256,
                     columns="".join(columns)
                 )
             )
 
-        content = ""
+        unverified = int(unverified_map.get(model_type, 0) or 0)
+        unverified_notice = ""
+        if unverified > 0:
+            util.printD(
+                f"Skipped {unverified} unverified {model_type} model(s) without valid SHA256 hash"
+            )
+            unverified_notice = (
+                f"<p class='ch-unverified-notice'>"
+                f"Could not verify {unverified} {html.escape(model_type)} file(s) "
+                f"(missing valid SHA256 hash; ensure --no-hashing is not enabled)."
+                f"</p>"
+            )
+
         if len(rows) > 0:
-            content = "".join(rows)
+            content = unverified_notice + "".join(rows)
+        elif unverified > 0:
+            content = f"No verified duplicate {html.escape(model_type)}s found!{unverified_notice}"
         else:
-            content = f"No duplicate {model_type}s found!"
+            content = f"No duplicate {html.escape(model_type)}s found!"
 
         articles.append(
             article_t.substitute(
-                section_name=model_type,
+                section_name=html.escape(model_type),
                 contents=content
             )
         )
@@ -397,11 +483,12 @@ def is_lycoris_lora(lyco, models):
     """
         Compares a lycoris model to scanned loras to ensure that they're not the same file.
     """
-    loras = None
-    try:
-        loras = models["lora"][lyco["hash"]]
-
-    except (KeyError, ValueError):
+    raw_hash = lyco.get("hash")
+    if not util.is_valid_sha256(raw_hash):
+        return False
+    sha256 = raw_hash.strip().upper()
+    loras = models.get("lora", {}).get(sha256)
+    if not loras:
         return False
 
     try:

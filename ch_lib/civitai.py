@@ -269,15 +269,15 @@ def _filter_catalog_entries(model_type: str, metadata_filter: dict, *, stall_tim
     no_info_only = False
     empty_info_only = False
     if metadata_filter:
-        no_info_only = metadata_filter.get("no_info_only", False)
-        empty_info_only = metadata_filter.get("empty_info_only", False)
+        no_info_only = bool(metadata_filter.get("no_info_only", False))
+        empty_info_only = bool(metadata_filter.get("empty_info_only", False))
 
-    entries = model.build_catalog(model_type, stall_timeout=stall_timeout)
-    filtered = []
-    for entry in entries:
-        if is_valid_file(os.path.dirname(entry.path), entry.filename, no_info_only, empty_info_only):
-            filtered.append(entry)
-    return filtered
+    return model.build_catalog(
+        model_type,
+        stall_timeout=stall_timeout,
+        no_info_only=no_info_only,
+        empty_info_only=empty_info_only,
+    )
 
 
 def get_model_names_by_type_and_filter(model_type: str, metadata_filter: dict) -> list:
@@ -314,6 +314,9 @@ def is_valid_file(root, filename, no_info_only, empty_info_only):
     base, ext = os.path.splitext(item)
     if ext.lower() not in model.EXTS:
         return False
+
+    if not no_info_only and not empty_info_only:
+        return True
 
     # find a model
     info_file = f"{base}{SUFFIX}{model.CIVITAI_EXT}"
@@ -727,7 +730,7 @@ def check_models_new_version_by_model_types(model_types: list, delay: float = 0.
     new_version_ids = []
 
     # walk all models
-    seen_realpaths = set()
+    seen_lexical = set()
     for model_type in model.folders:
         if model_type not in mts:
             continue
@@ -742,10 +745,10 @@ def check_models_new_version_by_model_types(model_types: list, delay: float = 0.
         ):
             util.printD(f"Scanning path: {model_folder}")
             for item in files:
-                real = util.canonical_file_path(item)
-                if real in seen_realpaths:
+                lex = util.lexical_file_path(item)
+                if lex in seen_lexical:
                     continue
-                seen_realpaths.add(real)
+                seen_lexical.add(lex)
 
                 root = os.path.dirname(item)
                 filename = os.path.basename(item)
@@ -768,14 +771,16 @@ def check_models_new_version_by_model_types(model_types: list, delay: float = 0.
 
 
 def move_model_to_subfolder(filepath, model_info):
-    model_id = model_info["modelId"]
+    model_id = model_info.get("modelId", "") if isinstance(model_info, dict) else ""
 
     if model_id == "":
         return None
 
     content = civitai_get(f'{URLS["modelId"]}{model_id}')
+    if not content or not isinstance(content, dict):
+        return filepath
 
-    tags = content["tags"]
+    tags = content.get("tags") or []
 
     # iterate through tags until we find one that matches MODEL_CATEGORIES
 
@@ -796,16 +801,23 @@ def move_model_to_subfolder(filepath, model_info):
 
             # create the new folder if it doesn't exist
             if not os.path.isdir(new_folder_path):
-                if not os.path.exists(new_folder_path):
+                if not os.path.lexists(new_folder_path):
                     os.makedirs(new_folder_path)
                 else:
-                    console.log(f"`{new_folder_path}` is not a directory. Skipping. Please delete or move the file `{new_folder_path}`.")
+                    util.printD(f"`{new_folder_path}` is not a directory. Skipping. Please delete or move the file `{new_folder_path}`.")
                     break
 
-            util.printD(f"Moving model from {filepath} to {new_folder_path}")
-
-            # move the file to the new folder
+            # move the file to the new folder without ever overwriting an existing destination
             new_filepath = os.path.join(new_folder_path, os.path.basename(filepath))
+            if os.path.lexists(new_filepath):
+                util.printD(f"Destination already exists; skipping move without overwriting: {new_filepath}")
+                return filepath
+
+            if not os.path.lexists(filepath):
+                util.printD(f"Source file no longer exists; skipping move: {filepath}")
+                return filepath
+
+            util.printD(f"Moving model from {filepath} to {new_folder_path}")
             os.rename(filepath, new_filepath)
 
             return new_filepath

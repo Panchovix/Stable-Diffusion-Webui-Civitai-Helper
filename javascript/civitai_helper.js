@@ -329,13 +329,16 @@ window.use_preview_prompt = function(e, model_type, search_term, model_path = ""
 };
 
 
-window.remove_dup_card = async function(e, model_type, search_term) {
+window.remove_dup_card = async function(e, model_type, search_term, model_path = "", root_path = "") {
     e.stopPropagation();
     e.preventDefault();
 
     let el = e.currentTarget;
 
-    let success = await remove_card(e, model_type, search_term);
+    let success = await remove_card(e, model_type, search_term, model_path, {
+        duplicate_delete: true,
+        root_path: root_path,
+    });
 
     if (success === true) {
         let parent = el.parentElement;
@@ -359,7 +362,7 @@ window.remove_dup_card = async function(e, model_type, search_term) {
 };
 
 
-window.remove_card = async function(e, model_type, search_term, model_path = "") {
+window.remove_card = async function(e, model_type, search_term, model_path = "", options = null) {
     console.log("start remove_card");
 
     // stop parent event
@@ -374,8 +377,17 @@ window.remove_card = async function(e, model_type, search_term, model_path = "")
     }
 
     // must confirm before removing
-    const target_label = model_path || search_term;
-    let rm_confirm = `\nConfirm to remove this model and all related files. This process is irreversible.\n\n${target_label}`;
+    const is_dup = Boolean(options && options.duplicate_delete);
+    const root_path = (options && options.root_path) ? options.root_path : "";
+    let rm_confirm;
+    if (is_dup) {
+        const root_line = root_path ? `Root: ${root_path}\n` : "";
+        const path_line = model_path ? `Path: ${model_path}\n` : `Target: ${search_term}\n`;
+        rm_confirm = `\nConfirm to remove this duplicate model and its unshared related files. This process is irreversible.\n\n${root_line}${path_line}`;
+    } else {
+        const target_label = model_path || search_term;
+        rm_confirm = `\nConfirm to remove this model and all related files. This process is irreversible.\n\n${target_label}`;
+    }
     if (!confirm(rm_confirm)) {
         return status;
     }
@@ -388,6 +400,12 @@ window.remove_card = async function(e, model_type, search_term, model_path = "")
     };
     if (model_path) {
         msg.model_path = model_path;
+    }
+    if (is_dup) {
+        msg.duplicate_delete = true;
+        if (root_path) {
+            msg.root_path = root_path;
+        }
     }
 
     // fill to msg box

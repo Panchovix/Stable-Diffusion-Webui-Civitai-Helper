@@ -93,9 +93,11 @@ def get_model_info_by_url_section():
             return [model_name_drop.update(choices=choices, value=kept_value), True]
         return [gr.Dropdown(choices=choices, value=kept_value), True]
 
-    # Populate initially ONLY from already-loaded in-memory core catalog (zero disk I/O during UI build)
+    # Populate initially ONLY from already-loaded in-memory core catalog (zero disk I/O during UI build).
+    # Keep model_list_loaded=False until a full catalog scan completes so first focus discovers all models
+    # across every configured root (including .sft and newly added extra dirs) without requiring Refresh.
     no_info_model_names = civitai.get_initial_model_selector_choices("ckp")
-    model_list_loaded = gr.State(bool(no_info_model_names))
+    model_list_loaded = gr.State(False)
 
     with gr.Column():
         gr.Markdown("### Get Model Info from Civitai by URL")

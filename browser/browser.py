@@ -2,12 +2,15 @@
 browser.py - Civitai Browser for Civitai Helper
 """
 
+import html
 import os
 from string import Template
 import urllib.parse
 import gradio as gr
+import requests
 from ch_lib import util
 from ch_lib import civitai
+from ch_lib import downloader
 
 from .supported_models import SUPPORTED_MODELS
 
@@ -52,7 +55,8 @@ def make_ui():
             current_page = 0
         return {"current_page": current_page, "pages": pages}
 
-    def perform_search(
+    def _run_search(
+        action,
         state,
         query,
         tag,
@@ -61,15 +65,13 @@ def make_ui():
         base_models,
         types,
         allow_nsfw,
-        evt: gr.EventData
     ):
         prev_state = _normalize_state(state)
-        target = getattr(evt, "target", None)
-        is_nav = target in (ch_prev_btn, ch_next_btn)
+        is_nav = action in ("prev", "next")
 
         if is_nav:
             next_state = {
-                "current_page": prev_state["current_page"] + (-1 if target == ch_prev_btn else 1),
+                "current_page": prev_state["current_page"] + (-1 if action == "prev" else 1),
                 "pages": list(prev_state["pages"]),
             }
             if (
@@ -111,7 +113,31 @@ def make_ui():
 
         util.printD(f"Loading data from API request: {url}")
 
-        response_json = civitai.civitai_get(url)
+        try:
+            with downloader.request_policy(
+                max_retries=downloader.BROWSER_MAX_RETRIES,
+                max_total_backoff=downloader.BROWSER_MAX_BACKOFF_SECONDS,
+                timeout=downloader.BROWSER_REQUEST_TIMEOUT,
+            ):
+                response_json = civitai.civitai_get(url)
+        except (
+            TimeoutError,
+            requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.RequestException,
+        ) as exc:
+            util.printD(f"Browser API request failed for {url}: {exc}")
+            can_prev = fallback_state["current_page"] > 0
+            can_next = (
+                fallback_state["current_page"] + 1 < len(fallback_state["pages"])
+                and bool(fallback_state["pages"][fallback_state["current_page"] + 1])
+            )
+            return [
+                fallback_state,
+                f"Civitai request failed: {html.escape(str(exc))}",
+                _btn_update(ch_prev_btn, can_prev),
+                _btn_update(ch_next_btn, can_next),
+            ]
 
         if not response_json or not isinstance(response_json, dict) or "items" not in response_json:
             can_prev = fallback_state["current_page"] > 0
@@ -150,6 +176,44 @@ def make_ui():
             _btn_update(ch_prev_btn, next_state["current_page"] > 0),
             _btn_update(ch_next_btn, next_page is not None),
         ]
+
+    def _make_search_handler(action: str):
+        def perform_search(
+            state,
+            query,
+            tag,
+            age,
+            sort,
+            base_models,
+            types,
+            allow_nsfw,
+            evt: gr.EventData = None,
+        ):
+            effective_action = action
+            # Only inspect evt.target for synthetic non-EventData direct-call harnesses;
+            # under real Gradio SessionState, button updates replace instances so rely
+            # strictly on the explicit bound `action` string.
+            if evt is not None and not isinstance(evt, gr.EventData):
+                target = getattr(evt, "target", None)
+                if target is ch_prev_btn:
+                    effective_action = "prev"
+                elif target is ch_next_btn:
+                    effective_action = "next"
+                elif target is ch_search_btn:
+                    effective_action = "search"
+            return _run_search(
+                effective_action,
+                state,
+                query,
+                tag,
+                age,
+                sort,
+                base_models,
+                types,
+                allow_nsfw,
+            )
+
+        return perform_search
 
     with gr.Row():
         gr.Markdown("# Browse and Search Civitai")
@@ -263,18 +327,18 @@ def make_ui():
     ]
 
     ch_search_btn.click(
-        perform_search,
+        _make_search_handler("search"),
         inputs=inputs,
         outputs=outputs
     )
 
     ch_prev_btn.click(
-        perform_search,
+        _make_search_handler("prev"),
         inputs=inputs,
         outputs=outputs
     )
     ch_next_btn.click(
-        perform_search,
+        _make_search_handler("next"),
         inputs=inputs,
         outputs=outputs
     )
