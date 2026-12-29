@@ -2104,6 +2104,159 @@ class TestAuditR3RemainingFindings(CivitaiHelperBaseTest):
         self.assertEqual([f for f, sz in reads if sz != 4], [])
         self.assertIn("uniqueB.pt", [f for f, _ in reads])
 
+    def test_duplicate_survivor_change_after_hash_cancels_before_any_unlink(self):
+        from ch_lib import catalog, duplicate_check, model
+
+        root = self.models_dir / "Lora"
+        a = self._write_model_with_info(root, "chosen.pt", b"alpha", 850)
+        b = self._write_model_with_info(root, "keep.pt", b"alpha", 851)
+        term = duplicate_check.make_search_term("lora", str(a), _sha256_file(a), duplicate_mode=True)
+        payload = dict(action="remove_card", model_type="lora", search_term=term,
+                       model_path=str(a), duplicate_peer_paths=[str(b)], request_id="remove-a")
+        original_files = model.get_model_files_from_model_path
+        original_check = catalog.verify_entry_identity_live
+
+        for change in ("replaced", "missing", "during_final_target_check", "after_final_peer_check"):
+            with self.subTest(change=change):
+                b.write_bytes(b"alpha")
+                listed = False
+
+                def replace_peer():
+                    incoming = root / "incoming.tmp"
+                    incoming.write_bytes(b"bravo")
+                    incoming.replace(b)
+
+                def list_files(path):
+                    nonlocal listed
+                    files = original_files(path)
+                    listed = True
+                    if change == "replaced":
+                        replace_peer()
+                    elif change == "missing":
+                        b.replace(root / "offline.tmp")
+                    return files
+
+                def check(entry, *args, **kwargs):
+                    result = original_check(entry, *args, **kwargs)
+                    if listed and entry.path == str(a) and change == "during_final_target_check":
+                        replace_peer()
+                    if listed and entry.path == str(b) and change == "after_final_peer_check":
+                        replace_peer()
+                    return result
+
+                with patch.object(model, "get_model_files_from_model_path", side_effect=list_files), \
+                     patch.object(catalog, "verify_entry_identity_live", side_effect=check):
+                    reply, calls = self._mock_js_action(payload)
+                self.assertTrue(listed)
+                self.assertEqual(calls, [])
+                self.assertEqual(a.read_bytes(), b"alpha")
+                self.assertEqual(json.loads(reply)["request_id"], "remove-a")
+                self.assertIn("Cancelled (no_duplicate_survivor)", reply)
+
+    def test_simultaneous_duplicate_deletions_keep_one_copy(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from ch_lib import duplicate_check, js_action_civitai as js, model
+
+        root = self.models_dir / "Lora"
+        pair = [self._write_model_with_info(root, name, b"valid", i)
+                for i, name in enumerate(("left.pt", "right.pt"), 860)]
+        messages = [json.dumps(dict(
+            action="remove_card", model_type="lora", model_path=str(path),
+            search_term=duplicate_check.make_search_term("lora", str(path), _sha256_file(path), duplicate_mode=True),
+        )) for path in pair]
+
+        # Both requests have already found a verified peer before either may commit.
+        listed = threading.Barrier(2, timeout=5)
+        original_files = model.get_model_files_from_model_path
+
+        def list_files(path):
+            files = original_files(path)
+            listed.wait()
+            return files
+
+        def move_aside(path):
+            path = Path(path)
+            self.assertEqual(path.parent, root)
+            path.replace(self.tmp / path.name)
+
+        with patch.object(model, "get_model_files_from_model_path", side_effect=list_files), \
+             patch.object(js.os, "remove", side_effect=move_aside), \
+             patch.object(js.util, "info"), patch.object(js.util, "error"), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            replies = list(pool.map(js.remove_model_by_path, messages))
+
+        self.assertEqual(replies.count("Done"), 1, replies)
+        self.assertEqual(sum("Cancelled (no_duplicate_survivor)" in r for r in replies), 1, replies)
+        self.assertEqual([p.read_bytes() for p in pair if p.exists()], [b"valid"])
+
+    def test_rename_rechecks_all_destinations_after_volume_validation(self):
+        from ch_lib import catalog, duplicate_check, model
+
+        root = self.models_dir / "Lora"
+        source = self._write_model_with_info(root, "source.pt", b"alpha", 862)
+        dest = root / "new.civitai.info"
+        original = catalog.verify_entry_identity_live
+        term = duplicate_check.make_search_term("lora", str(source), _sha256_file(source))
+
+        def late_target(entry, *args, **kwargs):
+            result = original(entry, *args, **kwargs)
+            if result[0] and listing.called and not dest.exists():
+                dest.write_bytes(b"another request")
+            return result
+
+        with patch.object(model, "get_model_files_from_model_path", wraps=model.get_model_files_from_model_path) as listing, \
+             patch.object(catalog, "verify_entry_identity_live", side_effect=late_target):
+            reply, calls = self._mock_js_action(dict(
+                action="rename_card", model_type="lora", search_term=term, new_name="new",
+            ))
+        self.assertIn("Cancelled (target_exists)", reply)
+        self.assertEqual(calls, [])
+        self.assertEqual(dest.read_bytes(), b"another request")
+
+    def test_duplicate_card_sends_current_row_only(self):
+        subprocess.run(
+            ["/usr/bin/node", "--test", str(EXT_ROOT / "tests" / "test_duplicate_peers.js")],
+            check=True, timeout=10,
+        )
+
+    def test_duplicate_hints_prioritize_peers_without_trusting_paths_or_sidecars(self):
+        from ch_lib import catalog, duplicate_check, model
+
+        root = self.models_dir / "Lora"
+        for i in range(16):
+            self._write_model_with_info(root, f"other/{i:02d}.pt", bytes([i]) * 5, 870 + i)
+        a = self._write_model_with_info(root, "selected.pt", b"valid", 890)
+        b = self._write_model_with_info(root, "zz_peer.pt", b"valid", 891)
+        info = Path(model.get_model_info_paths(str(b))[0])
+        data = json.loads(info.read_text(encoding="utf-8"))
+        data["files"][0].pop("hashes")
+        info.write_text(json.dumps(data), encoding="utf-8")
+        records = list(duplicate_check.gather_model_data(["lora"], cached_hash=False))[-1]
+        group = duplicate_check.check_for_dups(records)["lora"][_sha256_file(a).upper()]
+        selected = next(item for item in group if item["model_path"] == str(a))
+        external = self.tmp / "outside.pt"
+        external.write_bytes(a.read_bytes())
+        payload = dict(action="remove_card", model_type="lora", search_term=selected["search_term"],
+                       model_path=str(a), duplicate_delete=True,
+                       duplicate_peer_paths=[str(a), str(external), str(b), str(b)])
+        with patch.object(catalog, "_compute_file_hash", wraps=catalog._compute_file_hash) as hashes, \
+             patch.object(catalog, "_extract_sidecar_recorded_sha256") as metadata:
+            reply, calls = self._mock_js_action(payload)
+        self.assertEqual(reply, "Done")
+        self.assertIn(a, calls)
+        self.assertEqual([Path(c.args[0]) for c in hashes.call_args_list], [a, b])
+        metadata.assert_not_called()
+
+        # A stale hint must neither authorize the wrong file nor prevent fallback.
+        b.write_bytes(b"other")
+        reply, calls = self._mock_js_action(payload)
+        self.assertIn("Cancelled (no_duplicate_survivor)", reply)
+        self.assertEqual(calls, [])
+        self._write_model_with_info(root, "another.pt", b"valid", 892)
+        reply, calls = self._mock_js_action(payload)
+        self.assertEqual(reply, "Done")
+        self.assertIn(a, calls)
+
     def test_r3_js_request_id_correlation_and_backend_roundtrip(self):
         from modules import model_dirs, shared
         from ch_lib import duplicate_check, js_action_civitai as js, msg_handler
@@ -2194,24 +2347,27 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const code = fs.readFileSync(process.argv[1], 'utf8');
 const first = code.indexOf('function send_ch_py_msg');
-const waitEnd = code.indexOf('}, 1000);', first);
-const boundary = code.indexOf('});', waitEnd) + 3;
+const boundary = code.indexOf('function getActiveTabType', first);
 const openStart = code.indexOf('window.open_model_url = async');
 const openEnd = code.indexOf('window.add_trigger_words =', openStart);
 const start = code.indexOf('window.remove_card = async');
 const end = code.indexOf('window.replace_preview =', start);
-if (!(first >= 0 && boundary > waitEnd && waitEnd > first && openStart > boundary && openEnd > openStart && start > openEnd && end > start)) {
+if (!(first >= 0 && boundary > first && openStart > boundary && openEnd > openStart && start > openEnd && end > start)) {
   throw new Error('source layout changed');
 }
 const timer = new Map(); let serial = 0;
 const sent = [], refreshed = [], opened = [];
-const signal = { value: '', dispatchEvent() {} }, input = { value: '', dispatchEvent() {} };
+let signal = { value: '', dispatchEvent() {} }, mounted;
+const input = { value: '', dispatchEvent() {} };
 const app = {
   querySelector(id) { return id.startsWith('#ch_py_msg') ? signal : input; },
   getElementById() { return { click() { sent.push(JSON.parse(input.value)); } }; }
 };
 const ctx = {
   window: { open(u) { opened.push(u); } },
+  onElementMounted(selector, fn) {
+    if (selector === "#ch_py_msg_txtbox textarea") mounted = fn;
+  },
   stopEvent() {},
   gradioApp: () => app,
   confirm: () => true,
@@ -2222,7 +2378,7 @@ const ctx = {
   setInterval(fn) { timer.set(++serial, fn); return serial; },
   clearInterval(id) { timer.delete(id); }
 };
-vm.runInNewContext(code.slice(first, boundary) + '\n' + code.slice(openStart, openEnd) + '\n' + code.slice(start, end), ctx);
+vm.runInNewContext(code.slice(first, boundary) + '\n' + code.slice(openStart, openEnd) + '\n' + code.slice(start, end) + '\nwindow.pendingCount = () => ch_active_requests.size;', ctx);
 const tick = () => [...timer.values()].forEach(f => f());
 
 (async function() {
@@ -2291,7 +2447,51 @@ const tick = () => [...timer.values()].forEach(f => f());
   tick();
   await pu;
 
+  // Scenario 6: two writes before the next poll, without input events.
+  const pf = ctx.window.remove_card({}, 'lora', 'f', 'F', { duplicate_delete: true });
+  const pg = ctx.window.remove_card({}, 'ckp', 'g', 'G', { duplicate_delete: true });
+  const reply = (req, content) => JSON.stringify({ action: req.action, request_id: req.request_id, content });
+  const done = { status: 'Done', ok: true };
+  // Gradio replaces the response field with the first reply already set.
+  signal = { value: reply(sent[7], done), dispatchEvent() {} };
+  mounted(signal);
+  signal.value = reply(sent[8], done);
+  for (let i = 0; i < 6; i++) tick();
+  const burst = await Promise.all([pf, pg]);
+
+  // Scenario 7: Gradio remounts a textarea with a native accessor. Three
+  // different actions share it, with a delayed success and a duplicate reply.
+  const writes = [];
+  class Textarea {
+    get value() { return this.current || ''; }
+    set value(v) { this.current = v; writes.push(v); }
+    dispatchEvent() {}
+  }
+  signal = new Textarea();
+  const cancel = ctx.window.remove_card({}, 'lora', 'x', 'X');
+  const rename = ctx.window.rename_card({}, 'emb', 'y', 'old', 'Y');
+  const open = ctx.window.open_model_url({}, 'ckp', 'z', 'Z');
+  signal.value = reply(sent[11], { url: 'https://civitai.com/models/1002' });
+  signal.value = reply(sent[9], { status: 'Cancelled', ok: false });
+  signal.value = reply(sent[9], done);
+  signal.value = reply(sent[0], done);
+  signal.value = reply(sent[10], done);
+  const preservedAccessor = signal.value === writes[4] && writes.length === 5;
+  for (let i = 0; i < 6; i++) tick();
+  const [cancelled] = await Promise.all([cancel, rename, open]);
+
+  // An absent request field must never resubmit a previous command.
+  const query = app.querySelector;
+  app.querySelector = id => id.startsWith('#ch_js_msg') ? null : query(id);
+  const noInput = await ctx.window.remove_card({}, 'ckp', 'missing', 'missing');
+  app.querySelector = query;
+  // A synchronous click failure must not leave a pending waiter.
+  app.getElementById = () => ({ click() { throw new Error('click failed'); } });
+  const failed = await ctx.window.remove_card({}, 'ckp', 'bad', 'bad');
+
   process.stdout.write(JSON.stringify({
+    burst, cancelled, preservedAccessor, failed, noInput,
+    activeRequestsLeft: ctx.window.pendingCount(),
     uniqueIds: new Set(sent.map(s => s.request_id)).size === sent.length,
     reqCount: sent.length,
     resA,
@@ -2316,7 +2516,13 @@ const tick = () => [...timer.values()].forEach(f => f());
         )
         sim = json.loads(proc.stdout)
         self.assertTrue(sim["uniqueIds"])
-        self.assertEqual(sim["reqCount"], 7)
+        self.assertEqual(sim["reqCount"], 12)
+        self.assertEqual(sim["burst"], [True, True])
+        self.assertFalse(sim["cancelled"])
+        self.assertTrue(sim["preservedAccessor"])
+        self.assertFalse(sim["failed"])
+        self.assertFalse(sim["noInput"])
+        self.assertEqual(sim["activeRequestsLeft"], 0)
         self.assertFalse(sim["resA"])
         self.assertEqual(sim["afterPlainDone"], {"bSettledEarly": False, "boxCleared": True})
         self.assertEqual(sim["afterDelayedA"], {"bSettledEarly": False, "boxCleared": True})
@@ -2324,8 +2530,8 @@ const tick = () => [...timer.values()].forEach(f => f());
         self.assertTrue(sim["resC"])
         self.assertFalse(sim["resD"])
         self.assertTrue(sim["resE"])
-        self.assertEqual(sim["refreshed"], ["lora", "ckp", "vae"])
-        self.assertEqual(sim["opened"], ["https://civitai.com/models/1001"])
+        self.assertEqual(sim["refreshed"], ["lora", "ckp", "vae", "lora", "ckp", "emb"])
+        self.assertEqual(sim["opened"], ["https://civitai.com/models/1001", "https://civitai.com/models/1002"])
         self.assertEqual(sim["activeTimersLeft"], 0)
         self.assertIsNotNone(msg_handler.extract_request_id({"request_id": "abc"}))
         self.assertIsNone(msg_handler.extract_request_id({"request_id": "   "}))

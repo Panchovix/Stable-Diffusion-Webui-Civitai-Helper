@@ -4,6 +4,7 @@ handle msg between js and python side
 import json
 import os
 from pathlib import Path
+from threading import Lock
 import webbrowser
 import gradio as gr
 from . import util
@@ -387,6 +388,11 @@ def make_new_filename(candidate_file, model_name, new_name):
     return new_path
 
 
+# Sessions sharing this server must not approve opposing deletes or the same
+# rename destination. Keep catalog scans, hashes and volume probes outside.
+_mutation_lock = Lock()
+
+
 def rename_model_by_path(msg):
     """
     Rename a model file and all related ch_helper/
@@ -428,11 +434,6 @@ def rename_model_by_path(msg):
         new_path = make_new_filename(candidate_file, model_name, new_name)
         if new_path is None:
             continue
-        if os.path.lexists(new_path):
-            output = f"Cancelled (target_exists): Destination already exists: {new_path}"
-            util.error(output)
-            util.printD(output)
-            return _reply(output)
         planned.append((candidate_file, new_path))
 
     if not planned:
@@ -449,11 +450,21 @@ def rename_model_by_path(msg):
         util.printD(output)
         return _reply(output)
 
-    renamed = []
-    for candidate_file, new_path in planned:
-        renamed.append(f"* {candidate_file} to {new_path}")
-        util.printD(f"Renaming file {candidate_file} to {new_path}")
-        os.rename(candidate_file, new_path)
+    with _mutation_lock:
+        for _, new_path in planned:
+            if os.path.lexists(new_path):
+                output = f"Cancelled (target_exists): Destination already exists: {new_path}"
+                util.error(output)
+                return _reply(output)
+        if not catalog.matches_file_snapshot(entry):
+            output = f"Cancelled (identity_changed): File changed since verification: {entry.path}"
+            util.error(output)
+            return _reply(output)
+        renamed = []
+        for candidate_file, new_path in planned:
+            os.rename(candidate_file, new_path)
+            util.printD(f"Renamed file {candidate_file} to {new_path}")
+            renamed.append(f"* {candidate_file} to {new_path}")
 
     renamed = "\n".join(renamed)
     status = f"The following files were renamed: \n{renamed}"
@@ -489,37 +500,55 @@ def remove_model_by_path(msg):
         result.get("duplicate_delete") or result.get("require_duplicate_survivor")
     ) or parsed.is_duplicate_ref
 
+    survivor = None
     if is_duplicate_delete:
         effective_hash = (result.get("expected_hash") or "").strip().lower() or parsed.expected_hash
         raw_hints = result.get("duplicate_peer_paths")
         candidate_hints = raw_hints if isinstance(raw_hints, (list, tuple)) else None
-        survives, surv_err = catalog.has_surviving_duplicate_copy(
+        survivor, surv_err = catalog.find_surviving_duplicate_copy(
             entry,
             model_type,
             effective_hash,
             candidate_hints=candidate_hints,
         )
-        if not survives:
+        if survivor is None:
             output = f"Cancelled (no_duplicate_survivor): {surv_err}"
             util.error(output)
             util.printD(output)
             return _reply(output)
 
     model_files = model.get_model_files_from_model_path(model_path)
-
-    # Final lexical/symlink/root + physical stat snapshot confirmation immediately prior to disk mutation
-    ok, identity_err = catalog.verify_entry_identity_live(entry, model_type)
-    if not ok:
-        output = f"Cancelled (identity_changed): {identity_err}"
+    if not model_files or model_files[0] != model_path:
+        output = f"Cancelled (identity_changed): Model unavailable: {model_path}"
         util.error(output)
-        util.printD(output)
         return _reply(output)
 
-    removed = []
-    for candidate_file in model_files:
-        util.printD(f"* Removing file {candidate_file}")
-        removed.append(candidate_file)
-        os.remove(candidate_file)
+    # Check both configured roots and links after listing sidecars. These
+    # checks may probe slow volumes, so do them before acquiring the lock.
+    checks = [(entry, "identity_changed")]
+    if survivor is not None:
+        checks.append((survivor, "no_duplicate_survivor"))
+    for item, error_code in checks:
+        ok, reason = catalog.verify_entry_identity_live(item, model_type)
+        if not ok:
+            output = f"Cancelled ({error_code}): {reason}"
+            util.error(output)
+            return _reply(output)
+
+    with _mutation_lock:
+        # A competing request or a sync client may have replaced either path
+        # while the other volume was being checked. Never trust the old name.
+        for item, error_code in checks:
+            if not catalog.matches_file_snapshot(item):
+                output = f"Cancelled ({error_code}): File changed since verification: {item.path}"
+                util.error(output)
+                return _reply(output)
+
+        removed = []
+        for candidate_file in model_files:
+            os.remove(candidate_file)
+            util.printD(f"* Removed file {candidate_file}")
+            removed.append(candidate_file)
 
     removed = "\n".join(removed)
     status = f"The following files were removed: \n{removed}"

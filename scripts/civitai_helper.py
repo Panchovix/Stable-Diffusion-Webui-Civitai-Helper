@@ -156,11 +156,13 @@ def on_ui_tabs():
         )
 
         # ====events====
-        # js action
+        # Gradio 4+ otherwise drops a second click while the first is pending.
+        card_events = {} if gr.__version__.startswith("3.") else {"trigger_mode": "multiple"}
         js_open_url_btn.click(
             js_action_civitai.open_model_url,
             inputs=[js_msg_txtbox],
-            outputs=py_msg_txtbox
+            outputs=py_msg_txtbox,
+            **card_events,
         )
         js_add_trigger_words_btn.click(
             js_action_civitai.add_trigger_words,
@@ -191,12 +193,14 @@ def on_ui_tabs():
         js_rename_card_btn.click(
             js_action_civitai.rename_model_by_path,
             inputs=[js_msg_txtbox],
-            outputs=py_msg_txtbox
+            outputs=py_msg_txtbox,
+            **card_events,
         )
         js_remove_card_btn.click(
             js_action_civitai.remove_model_by_path,
             inputs=[js_msg_txtbox],
-            outputs=py_msg_txtbox
+            outputs=py_msg_txtbox,
+            **card_events,
         )
 
     if util.get_opts("ch_civitai_browser"):

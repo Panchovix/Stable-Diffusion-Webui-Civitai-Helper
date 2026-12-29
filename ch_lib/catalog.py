@@ -551,6 +551,12 @@ def _capture_file_identity_snapshot(
     )
 
 
+def matches_file_snapshot(entry: CatalogEntry) -> bool:
+    """Check the path and target against the hashed descriptor without re-reading the file."""
+    snap = entry.file_snapshot
+    return snap is not None and _capture_file_identity_snapshot(entry.path) == replace(snap, verified_hash=None)
+
+
 def _compute_file_hash(
     filepath: str,
     model_type: str,
@@ -907,25 +913,25 @@ def _resolved_direct_link_target(link_path: str) -> str:
     return util.lexical_file_path(os.path.join(os.path.dirname(os.path.abspath(link_path)), raw_target))
 
 
-def has_surviving_duplicate_copy(
+def find_surviving_duplicate_copy(
     entry: CatalogEntry,
     model_type: str,
     expected_hash: str | None,
     *,
     stall_timeout: float | None = None,
     candidate_hints: list[str] | tuple[str, ...] | None = None,
-) -> tuple[bool, str]:
-    """Confirm at least one OTHER accessible cataloged physical copy with matching valid SHA256 survives.
+) -> tuple[CatalogEntry | None, str]:
+    """Return a verified peer with the identity of the file descriptor we hashed.
 
     Pre-filters candidates by exact byte size (`st_size == target_size`) BEFORE computing any
     hashes and prioritizes hinted/same-duplicate-group candidates first so unrelated files of
     different sizes trigger zero hash reads.
     """
     if util.is_hashing_disabled():
-        return False, "Cannot verify duplicate survivor while --no-hashing is enabled"
+        return None, "Cannot verify duplicate survivor while --no-hashing is enabled"
 
     if not util.is_valid_sha256(expected_hash):
-        return False, "Duplicate deletion requires a valid full SHA256 hash"
+        return None, "Duplicate deletion requires a valid full SHA256 hash"
 
     target_hash = expected_hash.strip().lower()
 
@@ -939,7 +945,7 @@ def has_surviving_duplicate_copy(
         try:
             target_size = os.stat(entry.path).st_size
         except OSError as exc:
-            return False, f"Cannot stat selected file {entry.path}: {exc}"
+            return None, f"Cannot stat selected file {entry.path}: {exc}"
 
     entries = build_catalog(model_type, stall_timeout=stall_timeout, include_lycoris=False)
     hint_lexicals = {
@@ -948,6 +954,7 @@ def has_surviving_duplicate_copy(
         if isinstance(h, str) and h.strip()
     }
 
+    hinted: list[CatalogEntry] = []
     size_matched: list[CatalogEntry] = []
     for other in entries:
         if other.lexical_path == entry.lexical_path:
@@ -969,16 +976,14 @@ def has_surviving_duplicate_copy(
         if not stat.S_ISREG(other_st.st_mode) or other_st.st_size != target_size:
             continue
 
-        size_matched.append(other)
-
-    if not size_matched:
-        return False, f"No other accessible cataloged copy with matching SHA256 survives for {entry.path}"
+        if other.lexical_path in hint_lexicals:
+            hinted.append(other)
+        else:
+            size_matched.append(other)
 
     entry_filename_fold = entry.filename.casefold()
 
     def _candidate_priority(cand: CatalogEntry) -> tuple[int, str]:
-        if hint_lexicals and cand.lexical_path in hint_lexicals:
-            return (0, cand.lexical_path)
         sidecar_sha = _extract_sidecar_recorded_sha256(cand)
         if sidecar_sha == target_hash:
             return (1, cand.lexical_path)
@@ -986,19 +991,42 @@ def has_surviving_duplicate_copy(
             return (2, cand.lexical_path)
         return (3, cand.lexical_path)
 
-    if len(size_matched) > 1:
-        size_matched.sort(key=_candidate_priority)
+    def _candidates():
+        # Only consult unrelated sidecars if the live duplicate row did not
+        # provide a usable peer. A hint never bypasses catalog or hash checks.
+        yield from hinted
+        if len(size_matched) > 1:
+            size_matched.sort(key=_candidate_priority)
+        yield from size_matched
 
-    for other in size_matched:
+    for other in _candidates():
         ok, _err = verify_entry_identity_live(other, model_type)
         if not ok:
             continue
 
-        other_sha = _compute_file_hash(other.path, model_type, use_addnet_hash=False, use_cache=False)
-        if other_sha == target_hash:
-            return True, ""
+        snapshots: list[FileIdentitySnapshot] = []
+        other_sha = _compute_file_hash(
+            other.path, model_type, use_addnet_hash=False, use_cache=False, snapshot_out=snapshots,
+        )
+        if other_sha == target_hash and snapshots:
+            return replace(other, file_snapshot=snapshots[-1]), ""
 
-    return False, f"No other accessible cataloged copy with matching SHA256 survives for {entry.path}"
+    return None, f"No other accessible cataloged copy with matching SHA256 survives for {entry.path}"
+
+
+def has_surviving_duplicate_copy(
+    entry: CatalogEntry,
+    model_type: str,
+    expected_hash: str | None,
+    *,
+    stall_timeout: float | None = None,
+    candidate_hints: list[str] | tuple[str, ...] | None = None,
+) -> tuple[bool, str]:
+    """Keep the boolean API for callers that only need an existence check."""
+    survivor, error = find_surviving_duplicate_copy(
+        entry, model_type, expected_hash, stall_timeout=stall_timeout, candidate_hints=candidate_hints,
+    )
+    return survivor is not None, error
 
 
 def resolve_model(

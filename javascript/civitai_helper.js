@@ -66,23 +66,21 @@ window.hide_ch_path = function(_) {
 // msg is an object, not a string, will be stringify in this function
 function send_ch_py_msg(msg) {
     console.log("run send_ch_py_msg");
-    if (!msg) {
+    const js_msg_txtbox = gradioApp().querySelector("#ch_js_msg_txtbox textarea");
+    if (!msg || !js_msg_txtbox) {
         return null;
     }
     if (!msg.request_id) {
         msg.request_id = create_ch_request_id();
     }
-    let js_msg_txtbox = gradioApp().querySelector("#ch_js_msg_txtbox textarea");
-    if (js_msg_txtbox) {
-        // fill to msg box
-        js_msg_txtbox.value = JSON.stringify(msg);
-        js_msg_txtbox.dispatchEvent(new Event("input"));
-    }
+    js_msg_txtbox.value = JSON.stringify(msg);
+    js_msg_txtbox.dispatchEvent(new Event("input"));
     return msg.request_id;
 }
 
 let ch_request_serial = 0;
-const ch_active_requests = new Set();
+const ch_active_requests = new Map();
+const ch_observed_boxes = new WeakSet();
 
 function create_ch_request_id() {
     ch_request_serial += 1;
@@ -131,73 +129,80 @@ function extract_ch_py_status(raw_msg, expected_request_id = null, expected_acti
 }
 
 
-// get msg from python side from a hidden textbox
-// it will try once in every second, until it reach the max try times
-const get_new_ch_py_msg = (max_count = 5, expected_request_id = null) => new Promise((resolve, reject) => {
-    console.log("run get_new_ch_py_msg");
+// Gradio assigns textarea.value without firing an input event. Capture each
+// write before the next reply overwrites it, keeping only one per live request.
+function capture_ch_reply(raw) {
+    const reply = parse_ch_py_msg(raw);
+    const pending = ch_active_requests.get(reply?.request_id);
+    if (pending && !pending.reply && reply.action === pending.action) {
+        pending.reply = raw;
+    }
+}
 
-    if (expected_request_id) {
-        ch_active_requests.add(expected_request_id);
+const ch_reply_selector = "#ch_py_msg_txtbox textarea";
+function observe_ch_reply_box(box = gradioApp().querySelector(ch_reply_selector)) {
+    if (!box || ch_observed_boxes.has(box)) {
+        return box;
     }
 
+    // Wrap this instance only, preserving Gradio's own accessor if present.
+    const own = Object.getOwnPropertyDescriptor(box, "value");
+    const prop = own || Object.getOwnPropertyDescriptor(Object.getPrototypeOf(box), "value");
+    if (!prop || (own && !own.configurable) || (!own && !Object.isExtensible(box))
+        || (!prop.writable && !(prop.get && prop.set))) {
+        return box;
+    }
+    let value = prop.value;
+    Object.defineProperty(box, "value", {
+        configurable: true,
+        enumerable: prop.enumerable,
+        get: prop.get || (() => value),
+        set(next) {
+            if (prop.set) {
+                prop.set.call(this, next);
+            } else {
+                value = next;
+            }
+            capture_ch_reply(this.value);
+        },
+    });
+    ch_observed_boxes.add(box);
+    return box;
+}
+
+// A remounted field can already contain a reply by the time it appears.
+if (typeof onElementMounted === "function") {
+    onElementMounted(ch_reply_selector, box => {
+        observe_ch_reply_box(box);
+        capture_ch_reply(box.value);
+    });
+}
+
+const get_new_ch_py_msg = (max_count, msg, button) => new Promise((resolve) => {
+    observe_ch_reply_box();
+    const pending = {action: msg.action, reply: ""};
+    ch_active_requests.set(msg.request_id, pending);
+    try {
+        button.click();
+    } catch (error) {
+        ch_active_requests.delete(msg.request_id);
+        throw error;
+    }
+
+    // Retain the original polling window and a fallback for replaced or
+    // non-configurable textareas. Any waiter can drain the shared textbox.
     let count = 0;
-    const clear_py_msg_box = (box) => {
-        if (box) {
+    const interval = setInterval(() => {
+        const box = observe_ch_reply_box();
+        if (box?.value) {
+            capture_ch_reply(box.value);
             box.value = "";
             box.dispatchEvent(new Event("input"));
         }
-    };
-    const interval = setInterval(() => {
-        const py_msg_txtbox = gradioApp().querySelector("#ch_py_msg_txtbox textarea");
-        count++;
-
-        let new_msg = "";
-        let find_msg = false;
-
-        if (py_msg_txtbox && py_msg_txtbox.value) {
-            console.log("find py_msg_txtbox");
-            console.log("py_msg_txtbox value: ", py_msg_txtbox.value);
-
-            const raw_val = py_msg_txtbox.value;
-            if (expected_request_id) {
-                const parsed = parse_ch_py_msg(raw_val);
-                const msg_rid = (parsed && typeof parsed.request_id === "string") ? parsed.request_id : null;
-                if (msg_rid === expected_request_id) {
-                    new_msg = raw_val;
-                    find_msg = true;
-                } else if (!msg_rid || !ch_active_requests.has(msg_rid)) {
-                    // Discard stale, uncorrelated, or timed-out response from shared textbox
-                    clear_py_msg_box(py_msg_txtbox);
-                }
-            } else if (raw_val != "") {
-                new_msg = raw_val;
-                find_msg = true;
-            }
-        }
-
-        if (find_msg) {
-            //clear msg in both sides
-            clear_py_msg_box(py_msg_txtbox);
-            if (expected_request_id) {
-                ch_active_requests.delete(expected_request_id);
-            }
-
-            resolve(new_msg);
+        if (pending.reply || ++count > max_count) {
             clearInterval(interval);
-        } else if (count > max_count) {
-            if (expected_request_id) {
-                ch_active_requests.delete(expected_request_id);
-            }
-            if (py_msg_txtbox && py_msg_txtbox.value) {
-                const parsed = parse_ch_py_msg(py_msg_txtbox.value);
-                const msg_rid = (parsed && typeof parsed.request_id === "string") ? parsed.request_id : null;
-                if (!msg_rid || !ch_active_requests.has(msg_rid)) {
-                    clear_py_msg_box(py_msg_txtbox);
-                }
-            }
-
-            reject('');
-            clearInterval(interval);
+            ch_active_requests.delete(msg.request_id);
+            resolve(pending.reply);
         }
     }, 1000);
 });
@@ -309,14 +314,14 @@ window.open_model_url = async function(e, model_type, search_term, model_path = 
 
     // fill to msg box
     const request_id = send_ch_py_msg(msg);
+    if (!request_id) {
+        return false;
+    }
 
-    //click hidden button
-    js_open_url_btn.click();
-
-    //check response msg from python
+    // Register the waiter before clicking the hidden button.
     let new_py_msg = "";
     try {
-        new_py_msg = await get_new_ch_py_msg(5, request_id);
+        new_py_msg = await get_new_ch_py_msg(5, msg, js_open_url_btn);
     } catch (error) {
         console.log(error);
         new_py_msg = "";
@@ -428,30 +433,22 @@ window.remove_dup_card = async function(e, model_type, search_term, model_path =
     e.stopPropagation();
     e.preventDefault();
 
-    let el = e.currentTarget;
+    const column = e.currentTarget?.parentElement;
+    const cards = column?.closest(".duplicate_model");
+    // Read the live row on each click. The backend verifies each candidate independently.
+    const peers = Array.from(cards?.querySelectorAll(".card[data-path]") || [], card => card.dataset.path)
+        .filter(path => path && path !== model_path);
 
-    let success = await remove_card(e, model_type, search_term, model_path, {
+    const success = await remove_card(e, model_type, search_term, model_path, {
         duplicate_delete: true,
+        duplicate_peer_paths: peers,
         root_path: root_path,
     });
 
-    if (success === true) {
-        let parent = el.parentElement;
-
-        let sha256 = search_term.trim().split(/\s+/).pop().toUpperCase();
-        let row_id = `ch_${sha256}`;
-        let cards_id = `${row_id}_cards`;
-
-        let cards = document.getElementById(cards_id);
-        if (cards && parent) {
-            cards.removeChild(parent);
-
-            if (cards.children.length < 2) {
-                let row = document.getElementById(row_id);
-                if (row && row.parentElement) {
-                    row.parentElement.removeChild(row);
-                }
-            }
+    if (success === true && cards && column.parentElement === cards) {
+        cards.removeChild(column);
+        if (cards.children.length < 2) {
+            cards.parentElement?.remove();
         }
     }
 };
@@ -498,6 +495,9 @@ window.remove_card = async function(e, model_type, search_term, model_path = "",
     }
     if (is_dup) {
         msg.duplicate_delete = true;
+        if (options.duplicate_peer_paths?.length) {
+            msg.duplicate_peer_paths = options.duplicate_peer_paths;
+        }
         if (root_path) {
             msg.root_path = root_path;
         }
@@ -505,14 +505,14 @@ window.remove_card = async function(e, model_type, search_term, model_path = "",
 
     // fill to msg box
     const request_id = send_ch_py_msg(msg);
+    if (!request_id) {
+        return false;
+    }
 
-    //click hidden button
-    js_remove_card_btn.click();
-
-    //check response msg from python
+    // Register the waiter before clicking the hidden button.
     let new_py_msg = "";
     try {
-        new_py_msg = await get_new_ch_py_msg(5, request_id);
+        new_py_msg = await get_new_ch_py_msg(5, msg, js_remove_card_btn);
     } catch (error) {
         console.log(error);
         new_py_msg = error;
@@ -566,14 +566,14 @@ window.rename_card = async function(e, model_type, search_term, model_name, mode
 
     // fill to msg box
     const request_id = send_ch_py_msg(msg);
+    if (!request_id) {
+        return false;
+    }
 
-    //click hidden button
-    js_rename_card_btn.click();
-
-    //check response msg from python
+    // Register the waiter before clicking the hidden button.
     let new_py_msg = "";
     try {
-        new_py_msg = await get_new_ch_py_msg(5, request_id);
+        new_py_msg = await get_new_ch_py_msg(5, msg, js_rename_card_btn);
     } catch (error) {
         console.log(error);
         new_py_msg = error;
