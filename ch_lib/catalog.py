@@ -3,9 +3,10 @@ Unified model catalog, lexical per-entry identifiers, and safe resolution path.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 import re
+import stat
 from . import util
 
 
@@ -13,6 +14,23 @@ _CANONICAL_ID_PREFIX_RE = re.compile(r"^(chid:[0-9a-fA-F]{16,64})(?:\s+(.*))?$")
 _HEX_HASH_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
 _BRACKET_FAMILY_PREFIX_RE = re.compile(r"^\[[^\[\]]+\]\s+(.+)$")
 _DUP_MARKER_TOKEN = "chdup"
+
+
+@dataclass(frozen=True)
+class FileIdentitySnapshot:
+    st_dev: int
+    st_ino: int
+    st_size: int
+    st_mtime_ns: int
+    is_symlink: bool
+    symlink_target: str | None = None
+    st_ctime_ns: int | None = None
+    target_st_dev: int | None = None
+    target_st_ino: int | None = None
+    target_st_size: int | None = None
+    target_st_mtime_ns: int | None = None
+    target_st_ctime_ns: int | None = None
+    verified_hash: str | None = None
 
 
 @dataclass(frozen=True)
@@ -32,6 +50,7 @@ class CatalogEntry:
     filename: str
     stem: str
     display_name: str
+    file_snapshot: FileIdentitySnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -50,6 +69,7 @@ class ResolutionResult:
     entry: CatalogEntry | None
     status: str  # "ok" | "not_found" | "ambiguous" | "hash_mismatch" | "root_unavailable" | "path_mismatch" | "invalid_input" | "unverified_identity" | "hashing_disabled"
     reason: str = ""
+    snapshot: FileIdentitySnapshot | None = None
 
 
 def _to_posix(path: str) -> str:
@@ -264,7 +284,7 @@ def build_catalog(
     if model_type not in model.folders:
         return []
 
-    model_folders = model.get_model_folders(model_type, include_lycoris=include_lycoris)
+    model_folders = model.get_configured_model_folders(model_type, include_lycoris=include_lycoris)
     if not model_folders:
         return []
 
@@ -491,20 +511,111 @@ def _entry_matches_rel_or_root(entry: CatalogEntry, norm_path: str, model_type: 
     return False
 
 
-def _compute_file_hash(filepath: str, model_type: str, *, use_addnet_hash: bool, use_cache: bool) -> str | None:
+def _stat_tuple(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _capture_file_identity_snapshot(
+    filepath: str,
+    *,
+    verified_hash: str | None = None,
+) -> FileIdentitySnapshot | None:
+    """Capture an exact physical file identity snapshot (lstat + symlink target + resolved stat)."""
+    try:
+        lst = os.lstat(filepath)
+        is_lnk = stat.S_ISLNK(lst.st_mode)
+        link_target = os.readlink(filepath) if is_lnk else None
+        if is_lnk:
+            tst = os.stat(filepath)
+        else:
+            if not stat.S_ISREG(lst.st_mode):
+                return None
+            tst = lst
+    except OSError:
+        return None
+
+    return FileIdentitySnapshot(
+        st_dev=lst.st_dev,
+        st_ino=lst.st_ino,
+        st_size=lst.st_size,
+        st_mtime_ns=lst.st_mtime_ns,
+        is_symlink=is_lnk,
+        symlink_target=link_target,
+        st_ctime_ns=lst.st_ctime_ns,
+        target_st_dev=tst.st_dev,
+        target_st_ino=tst.st_ino,
+        target_st_size=tst.st_size,
+        target_st_mtime_ns=tst.st_mtime_ns,
+        target_st_ctime_ns=tst.st_ctime_ns,
+        verified_hash=verified_hash,
+    )
+
+
+def _compute_file_hash(
+    filepath: str,
+    model_type: str,
+    *,
+    use_addnet_hash: bool,
+    use_cache: bool,
+    snapshot_out: list[FileIdentitySnapshot] | None = None,
+) -> str | None:
     if util.is_hashing_disabled():
         return None
 
     if not use_cache:
-        # Direct on-disk read for strict revalidation (bypass cache completely)
+        # Direct on-disk read for strict revalidation (bypass cache completely).
+        # Capture lstat + fstat before and after reading the open FD so the recorded
+        # FileIdentitySnapshot corresponds to the exact bytes hashed.
         try:
+            lst_before = os.lstat(filepath)
+            is_lnk = stat.S_ISLNK(lst_before.st_mode)
+            link_target = os.readlink(filepath) if is_lnk else None
             with open(filepath, "rb") as fh:
+                fst_before = os.fstat(fh.fileno())
+                if not stat.S_ISREG(fst_before.st_mode):
+                    return None
+                if not is_lnk and _stat_tuple(fst_before) != _stat_tuple(lst_before):
+                    return None
                 result = None
                 for result in util.calculate_sha256(fh, use_addnet_hash=use_addnet_hash):
                     pass
-                return result.lower() if isinstance(result, str) and result else None
+                fst_after = os.fstat(fh.fileno())
+            lst_after = os.lstat(filepath)
+            if _stat_tuple(fst_before) != _stat_tuple(fst_after):
+                return None
+            if _stat_tuple(lst_before) != _stat_tuple(lst_after):
+                return None
+            if is_lnk:
+                if os.readlink(filepath) != link_target:
+                    return None
+                st_after = os.stat(filepath)
+                if _stat_tuple(st_after) != _stat_tuple(fst_after):
+                    return None
+            elif _stat_tuple(lst_after) != _stat_tuple(fst_after):
+                return None
         except OSError:
             return None
+
+        digest = result.lower() if isinstance(result, str) and result else None
+        if digest and snapshot_out is not None:
+            snapshot_out.append(
+                FileIdentitySnapshot(
+                    st_dev=lst_after.st_dev,
+                    st_ino=lst_after.st_ino,
+                    st_size=lst_after.st_size,
+                    st_mtime_ns=lst_after.st_mtime_ns,
+                    is_symlink=is_lnk,
+                    symlink_target=link_target,
+                    st_ctime_ns=lst_after.st_ctime_ns,
+                    target_st_dev=fst_after.st_dev,
+                    target_st_ino=fst_after.st_ino,
+                    target_st_size=fst_after.st_size,
+                    target_st_mtime_ns=fst_after.st_mtime_ns,
+                    target_st_ctime_ns=fst_after.st_ctime_ns,
+                    verified_hash=digest,
+                )
+            )
+        return digest
 
     result = None
     for result in util.gen_file_sha256(
@@ -517,28 +628,50 @@ def _compute_file_hash(filepath: str, model_type: str, *, use_addnet_hash: bool,
     return result.lower() if isinstance(result, str) and result else None
 
 
-def _entry_matches_hash(entry: CatalogEntry, expected_hash: str, *, use_cache: bool) -> bool:
+def _entry_matches_hash(
+    entry: CatalogEntry,
+    expected_hash: str,
+    *,
+    use_cache: bool,
+    snapshot_out: list[FileIdentitySnapshot] | None = None,
+) -> bool:
     """Verify whether `entry` matches `expected_hash` (full SHA256, AutoV2 prefix, or AutoV3/addnet hash)."""
     target = expected_hash.strip().lower()
     if not target:
         return False
 
-    full_sha = _compute_file_hash(entry.path, entry.model_type, use_addnet_hash=False, use_cache=use_cache)
+    full_snaps: list[FileIdentitySnapshot] = []
+    full_kwargs = {"use_addnet_hash": False, "use_cache": use_cache}
+    if snapshot_out is not None:
+        full_kwargs["snapshot_out"] = full_snaps
+    full_sha = _compute_file_hash(entry.path, entry.model_type, **full_kwargs)
     if full_sha:
         if len(target) == 64:
             if full_sha == target:
+                if snapshot_out is not None and full_snaps:
+                    snapshot_out.append(full_snaps[-1])
                 return True
         elif full_sha.startswith(target):
+            if snapshot_out is not None and full_snaps:
+                snapshot_out.append(full_snaps[-1])
             return True
 
     _, ext = os.path.splitext(entry.path)
     if ext.lower() in (".safetensors", ".sft"):
-        addnet_sha = _compute_file_hash(entry.path, entry.model_type, use_addnet_hash=True, use_cache=use_cache)
+        addnet_snaps: list[FileIdentitySnapshot] = []
+        addnet_kwargs = {"use_addnet_hash": True, "use_cache": use_cache}
+        if snapshot_out is not None:
+            addnet_kwargs["snapshot_out"] = addnet_snaps
+        addnet_sha = _compute_file_hash(entry.path, entry.model_type, **addnet_kwargs)
         if addnet_sha:
             if len(target) == 64:
                 if addnet_sha == target:
+                    if snapshot_out is not None and addnet_snaps:
+                        snapshot_out.append(addnet_snaps[-1])
                     return True
             elif addnet_sha.startswith(target):
+                if snapshot_out is not None and addnet_snaps:
+                    snapshot_out.append(addnet_snaps[-1])
                 return True
 
     return False
@@ -632,8 +765,13 @@ def _find_candidates_for_path(
     return []
 
 
-def verify_entry_identity_live(entry: CatalogEntry, model_type: str) -> tuple[bool, str]:
-    """Revalidate exact active root, lexical containment, existence, symlink status/target, and identity on disk."""
+def verify_entry_identity_live(
+    entry: CatalogEntry,
+    model_type: str,
+    *,
+    snapshot: FileIdentitySnapshot | None = None,
+) -> tuple[bool, str]:
+    """Revalidate exact active root, lexical containment, existence, symlink status/target, and physical file snapshot on disk."""
     from . import model
 
     model_dirs = model._get_model_dirs_module()
@@ -653,7 +791,7 @@ def verify_entry_identity_live(entry: CatalogEntry, model_type: str) -> tuple[bo
         except Exception:
             pass
 
-    active_folders = model.get_model_folders(model_type)
+    active_folders = model.get_configured_model_folders(model_type)
     active_root_lexicals = {util.lexical_file_path(f) for f in active_folders}
     if entry.root_lexical not in active_root_lexicals:
         return False, f"Model root is no longer active in configuration: {entry.root}"
@@ -691,6 +829,68 @@ def verify_entry_identity_live(entry: CatalogEntry, model_type: str) -> tuple[bo
     if live_canon != entry.canonical_path:
         return False, f"Resolved target identity changed on disk for {entry.path}"
 
+    snap = snapshot if snapshot is not None else entry.file_snapshot
+    if snap is not None:
+        try:
+            live_lstat = os.lstat(entry.path)
+        except OSError as exc:
+            return False, f"Could not stat model entry on disk for {entry.path}: {exc}"
+
+        if stat.S_ISLNK(live_lstat.st_mode) != snap.is_symlink:
+            return (
+                False,
+                f"File symlink type changed since verification for {entry.path}; please refresh the model list and try again",
+            )
+
+        if (
+            live_lstat.st_dev != snap.st_dev
+            or live_lstat.st_ino != snap.st_ino
+            or live_lstat.st_size != snap.st_size
+            or live_lstat.st_mtime_ns != snap.st_mtime_ns
+            or (snap.st_ctime_ns is not None and live_lstat.st_ctime_ns != snap.st_ctime_ns)
+        ):
+            return (
+                False,
+                f"File identity changed on disk since verification for {entry.path} "
+                f"(dev/ino/size/mtime mismatch); please refresh the model list and try again",
+            )
+
+        if snap.is_symlink:
+            try:
+                live_link_target = os.readlink(entry.path)
+                live_target_stat = os.stat(entry.path)
+            except OSError as exc:
+                return False, f"Could not stat symlink target for {entry.path}: {exc}"
+            if live_link_target != snap.symlink_target:
+                return False, f"Symlink target changed on disk for {entry.path}"
+            if snap.target_st_ino is not None and (
+                live_target_stat.st_dev != snap.target_st_dev
+                or live_target_stat.st_ino != snap.target_st_ino
+                or live_target_stat.st_size != snap.target_st_size
+                or live_target_stat.st_mtime_ns != snap.target_st_mtime_ns
+                or (snap.target_st_ctime_ns is not None and live_target_stat.st_ctime_ns != snap.target_st_ctime_ns)
+            ):
+                return (
+                    False,
+                    f"Symlink target file changed on disk since verification for {entry.path} "
+                    f"(dev/ino/size/mtime mismatch); please refresh the model list and try again",
+                )
+        else:
+            if not stat.S_ISREG(live_lstat.st_mode):
+                return False, f"Model file is no longer a regular file on disk: {entry.path}"
+            if snap.target_st_ino is not None and (
+                live_lstat.st_dev != snap.target_st_dev
+                or live_lstat.st_ino != snap.target_st_ino
+                or live_lstat.st_size != snap.target_st_size
+                or live_lstat.st_mtime_ns != snap.target_st_mtime_ns
+                or (snap.target_st_ctime_ns is not None and live_lstat.st_ctime_ns != snap.target_st_ctime_ns)
+            ):
+                return (
+                    False,
+                    f"File identity changed on disk since verification for {entry.path} "
+                    f"(dev/ino/size/mtime mismatch); please refresh the model list and try again",
+                )
+
     return True, ""
 
 
@@ -713,8 +913,14 @@ def has_surviving_duplicate_copy(
     expected_hash: str | None,
     *,
     stall_timeout: float | None = None,
+    candidate_hints: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[bool, str]:
-    """Confirm at least one OTHER accessible cataloged physical copy with matching valid SHA256 survives."""
+    """Confirm at least one OTHER accessible cataloged physical copy with matching valid SHA256 survives.
+
+    Pre-filters candidates by exact byte size (`st_size == target_size`) BEFORE computing any
+    hashes and prioritizes hinted/same-duplicate-group candidates first so unrelated files of
+    different sizes trigger zero hash reads.
+    """
     if util.is_hashing_disabled():
         return False, "Cannot verify duplicate survivor while --no-hashing is enabled"
 
@@ -722,8 +928,27 @@ def has_surviving_duplicate_copy(
         return False, "Duplicate deletion requires a valid full SHA256 hash"
 
     target_hash = expected_hash.strip().lower()
-    entries = build_catalog(model_type, stall_timeout=stall_timeout, include_lycoris=False)
 
+    target_size: int | None = None
+    if entry.file_snapshot is not None:
+        if entry.file_snapshot.target_st_size is not None:
+            target_size = entry.file_snapshot.target_st_size
+        elif not entry.file_snapshot.is_symlink:
+            target_size = entry.file_snapshot.st_size
+    if target_size is None:
+        try:
+            target_size = os.stat(entry.path).st_size
+        except OSError as exc:
+            return False, f"Cannot stat selected file {entry.path}: {exc}"
+
+    entries = build_catalog(model_type, stall_timeout=stall_timeout, include_lycoris=False)
+    hint_lexicals = {
+        util.lexical_file_path(h)
+        for h in (candidate_hints or ())
+        if isinstance(h, str) and h.strip()
+    }
+
+    size_matched: list[CatalogEntry] = []
     for other in entries:
         if other.lexical_path == entry.lexical_path:
             continue
@@ -736,6 +961,35 @@ def has_surviving_duplicate_copy(
             if other.is_symlink and _resolved_direct_link_target(other.path) == entry.lexical_path:
                 continue
 
+        # Pre-filter by exact target file size before doing any disk hash read
+        try:
+            other_st = os.stat(other.path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(other_st.st_mode) or other_st.st_size != target_size:
+            continue
+
+        size_matched.append(other)
+
+    if not size_matched:
+        return False, f"No other accessible cataloged copy with matching SHA256 survives for {entry.path}"
+
+    entry_filename_fold = entry.filename.casefold()
+
+    def _candidate_priority(cand: CatalogEntry) -> tuple[int, str]:
+        if hint_lexicals and cand.lexical_path in hint_lexicals:
+            return (0, cand.lexical_path)
+        sidecar_sha = _extract_sidecar_recorded_sha256(cand)
+        if sidecar_sha == target_hash:
+            return (1, cand.lexical_path)
+        if cand.filename.casefold() == entry_filename_fold:
+            return (2, cand.lexical_path)
+        return (3, cand.lexical_path)
+
+    if len(size_matched) > 1:
+        size_matched.sort(key=_candidate_priority)
+
+    for other in size_matched:
         ok, _err = verify_entry_identity_live(other, model_type)
         if not ok:
             continue
@@ -913,6 +1167,7 @@ def resolve_model(
         or len(candidates) > 1
         or len(effective_hash) in (10, 12, 64)
     )
+    cand_snapshots: dict[str, FileIdentitySnapshot] = {}
     if must_verify_hash and effective_hash:
         if util.is_hashing_disabled():
             return ResolutionResult(
@@ -920,11 +1175,18 @@ def resolve_model(
                 "hashing_disabled",
                 f"Cannot verify content hash for '{identifier}' while --no-hashing is enabled",
             )
-        verified = [
-            cand
-            for cand in candidates
-            if _entry_matches_hash(cand, effective_hash, use_cache=not revalidate_disk)
-        ]
+        verified: list[CatalogEntry] = []
+        for cand in candidates:
+            snaps: list[FileIdentitySnapshot] = []
+            if _entry_matches_hash(
+                cand,
+                effective_hash,
+                use_cache=not revalidate_disk,
+                snapshot_out=snaps if revalidate_disk else None,
+            ):
+                verified.append(cand)
+                if snaps:
+                    cand_snapshots[cand.lexical_path] = snaps[-1]
         if not verified:
             return ResolutionResult(
                 None,
@@ -942,11 +1204,21 @@ def resolve_model(
         )
 
     winner = candidates[0]
+    verified_snap = cand_snapshots.get(winner.lexical_path)
 
-    # Step 4: Final live disk, symlink, & active-root revalidation for destructive operations
+    # Step 4: Final live disk, symlink, physical snapshot & active-root revalidation for destructive operations
     if revalidate_disk:
+        if verified_snap is None:
+            verified_snap = _capture_file_identity_snapshot(winner.path, verified_hash=effective_hash)
+        if verified_snap is None:
+            return ResolutionResult(
+                None,
+                "root_unavailable",
+                f"Could not capture physical file identity snapshot for '{winner.path}'",
+            )
+        winner = replace(winner, file_snapshot=verified_snap)
         ok, err_reason = verify_entry_identity_live(winner, model_type)
         if not ok:
             return ResolutionResult(None, "root_unavailable", err_reason)
 
-    return ResolutionResult(winner, "ok", "")
+    return ResolutionResult(winner, "ok", "", snapshot=verified_snap)

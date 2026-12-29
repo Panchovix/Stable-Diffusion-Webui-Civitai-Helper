@@ -61,18 +61,36 @@ def gather_model_data(model_types, cached_hash):
 
         combined = []
         seen_lexical = set()
-        for model_folder in model.get_model_folders(model_type, include_lycoris=False):
-            result = []
-            for result in scan_dir(model_folder, model_type, cached_hash):
-                yield result
-
-            if isinstance(result, list):
-                for entry in result:
-                    lex = util.lexical_file_path(entry["model_path"])
-                    if not lex or lex in seen_lexical:
-                        continue
-                    seen_lexical.add(lex)
-                    combined.append(entry)
+        configured_folders = model.get_configured_model_folders(model_type, include_lycoris=False)
+        for model_folder, files in util.scan_folders_safe(
+            configured_folders,
+            scope=f"ch_dup_{model_type}",
+            allowed_extensions=[model.CIVITAI_EXT],
+            follow_symlinks=True,
+            prune_others=True,
+        ):
+            suffix = f"{civitai.SUFFIX}{model.CIVITAI_EXT}"
+            util.printD(f"Scanning path: {model_folder}")
+            for filepath in files:
+                filename = os.path.basename(filepath)
+                root = os.path.dirname(filepath)
+                try:
+                    if filename.endswith(suffix):
+                        result = None
+                        for result in parse_metadata(model_folder, root, filename, suffix, model_type, cached_hash):
+                            yield result
+                        data = result
+                        if data:
+                            lex = util.lexical_file_path(data["model_path"])
+                            if not lex or lex in seen_lexical:
+                                continue
+                            seen_lexical.add(lex)
+                            combined.append(data)
+                except (IndexError, KeyError, ValueError):
+                    util.printD(f"Error occurred on file `{filepath}`")
+                    traceback.print_exc()
+                    util.printD("You can probably ignore this")
+                    continue
 
         models[model_type] = combined
 

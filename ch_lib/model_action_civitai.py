@@ -151,7 +151,7 @@ def scan_model(scan_model_types, refetch_old, organize_models=False, progress=gr
         if model_type not in model_types:
             continue
 
-        model_folders = model.get_model_folders(model_type, include_lycoris=False)
+        model_folders = model.get_configured_model_folders(model_type, include_lycoris=False)
         for model_folder, files in util.scan_folders_safe(
             model_folders,
             scope=f"ch_scan_{model_type}",

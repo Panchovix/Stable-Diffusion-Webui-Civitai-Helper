@@ -66,49 +66,135 @@ window.hide_ch_path = function(_) {
 // msg is an object, not a string, will be stringify in this function
 function send_ch_py_msg(msg) {
     console.log("run send_ch_py_msg");
+    if (!msg) {
+        return null;
+    }
+    if (!msg.request_id) {
+        msg.request_id = create_ch_request_id();
+    }
     let js_msg_txtbox = gradioApp().querySelector("#ch_js_msg_txtbox textarea");
-    if (js_msg_txtbox && msg) {
+    if (js_msg_txtbox) {
         // fill to msg box
         js_msg_txtbox.value = JSON.stringify(msg);
         js_msg_txtbox.dispatchEvent(new Event("input"));
     }
+    return msg.request_id;
+}
 
+let ch_request_serial = 0;
+const ch_active_requests = new Set();
+
+function create_ch_request_id() {
+    ch_request_serial += 1;
+    return `ch_${Date.now()}_${ch_request_serial}`;
+}
+
+function parse_ch_py_msg(raw_msg) {
+    if (typeof raw_msg !== "string" || !raw_msg) {
+        return null;
+    }
+    try {
+        const parsed = JSON.parse(raw_msg);
+        if (parsed && typeof parsed === "object") {
+            return parsed;
+        }
+    } catch (_err) {
+        return null;
+    }
+    return null;
+}
+
+function extract_ch_py_status(raw_msg, expected_request_id = null, expected_action = null) {
+    if (!raw_msg) {
+        return "";
+    }
+    const parsed = parse_ch_py_msg(raw_msg);
+    if (parsed) {
+        if (expected_request_id && parsed.request_id !== expected_request_id) {
+            return "";
+        }
+        if (expected_action && parsed.action && parsed.action !== expected_action) {
+            return "";
+        }
+        if (parsed.content && typeof parsed.content.status === "string") {
+            return parsed.content.status;
+        }
+        if (typeof parsed.status === "string") {
+            return parsed.status;
+        }
+        return "";
+    }
+    if (expected_request_id) {
+        return "";
+    }
+    return String(raw_msg);
 }
 
 
 // get msg from python side from a hidden textbox
-// it will try once in every sencond, until it reach the max try times
-const get_new_ch_py_msg = (max_count = 5) => new Promise((resolve, reject) => {
+// it will try once in every second, until it reach the max try times
+const get_new_ch_py_msg = (max_count = 5, expected_request_id = null) => new Promise((resolve, reject) => {
     console.log("run get_new_ch_py_msg");
 
+    if (expected_request_id) {
+        ch_active_requests.add(expected_request_id);
+    }
+
     let count = 0;
-    let new_msg = "";
-    let find_msg = false;
+    const clear_py_msg_box = (box) => {
+        if (box) {
+            box.value = "";
+            box.dispatchEvent(new Event("input"));
+        }
+    };
     const interval = setInterval(() => {
         const py_msg_txtbox = gradioApp().querySelector("#ch_py_msg_txtbox textarea");
         count++;
+
+        let new_msg = "";
+        let find_msg = false;
 
         if (py_msg_txtbox && py_msg_txtbox.value) {
             console.log("find py_msg_txtbox");
             console.log("py_msg_txtbox value: ", py_msg_txtbox.value);
 
-            new_msg = py_msg_txtbox.value;
-            if (new_msg != "") {
+            const raw_val = py_msg_txtbox.value;
+            if (expected_request_id) {
+                const parsed = parse_ch_py_msg(raw_val);
+                const msg_rid = (parsed && typeof parsed.request_id === "string") ? parsed.request_id : null;
+                if (msg_rid === expected_request_id) {
+                    new_msg = raw_val;
+                    find_msg = true;
+                } else if (!msg_rid || !ch_active_requests.has(msg_rid)) {
+                    // Discard stale, uncorrelated, or timed-out response from shared textbox
+                    clear_py_msg_box(py_msg_txtbox);
+                }
+            } else if (raw_val != "") {
+                new_msg = raw_val;
                 find_msg = true;
             }
         }
 
         if (find_msg) {
             //clear msg in both sides
-            py_msg_txtbox.value = "";
-            py_msg_txtbox.dispatchEvent(new Event("input"));
+            clear_py_msg_box(py_msg_txtbox);
+            if (expected_request_id) {
+                ch_active_requests.delete(expected_request_id);
+            }
 
             resolve(new_msg);
             clearInterval(interval);
         } else if (count > max_count) {
-            //clear msg in both sides
-            py_msg_txtbox.value = "";
-            py_msg_txtbox.dispatchEvent(new Event("input"));
+            if (expected_request_id) {
+                ch_active_requests.delete(expected_request_id);
+            }
+            if (py_msg_txtbox && py_msg_txtbox.value) {
+                const parsed = parse_ch_py_msg(py_msg_txtbox.value);
+                const msg_rid = (parsed && typeof parsed.request_id === "string") ? parsed.request_id : null;
+                if (!msg_rid || !ch_active_requests.has(msg_rid)) {
+                    clear_py_msg_box(py_msg_txtbox);
+                }
+            }
 
             reject('');
             clearInterval(interval);
@@ -222,23 +308,32 @@ window.open_model_url = async function(e, model_type, search_term, model_path = 
     }
 
     // fill to msg box
-    send_ch_py_msg(msg);
+    const request_id = send_ch_py_msg(msg);
 
     //click hidden button
     js_open_url_btn.click();
 
     //check response msg from python
-    let new_py_msg = await get_new_ch_py_msg();
+    let new_py_msg = "";
+    try {
+        new_py_msg = await get_new_ch_py_msg(5, request_id);
+    } catch (error) {
+        console.log(error);
+        new_py_msg = "";
+    }
     console.log("new_py_msg: ", new_py_msg);
 
     //check msg
     if (new_py_msg) {
-        let py_msg_json = JSON.parse(new_py_msg);
-        //check for url
-        if (py_msg_json && py_msg_json.content) {
-            if (py_msg_json.content.url) {
-                window.open(py_msg_json.content.url, "_blank");
-            }
+        let py_msg_json = parse_ch_py_msg(new_py_msg);
+        //check for url on matching correlated response
+        if (
+            py_msg_json
+            && (!request_id || py_msg_json.request_id === request_id)
+            && py_msg_json.content
+            && py_msg_json.content.url
+        ) {
+            window.open(py_msg_json.content.url, "_blank");
         }
     }
 
@@ -409,7 +504,7 @@ window.remove_card = async function(e, model_type, search_term, model_path = "",
     }
 
     // fill to msg box
-    send_ch_py_msg(msg);
+    const request_id = send_ch_py_msg(msg);
 
     //click hidden button
     js_remove_card_btn.click();
@@ -417,7 +512,7 @@ window.remove_card = async function(e, model_type, search_term, model_path = "",
     //check response msg from python
     let new_py_msg = "";
     try {
-        new_py_msg = await get_new_ch_py_msg();
+        new_py_msg = await get_new_ch_py_msg(5, request_id);
     } catch (error) {
         console.log(error);
         new_py_msg = error;
@@ -426,7 +521,8 @@ window.remove_card = async function(e, model_type, search_term, model_path = "",
     console.log("new_py_msg:");
     console.log(new_py_msg);
 
-    if (new_py_msg === "Done") {
+    const reply_status = extract_ch_py_status(new_py_msg, request_id, "remove_card");
+    if (reply_status === "Done") {
         status = true;
         refresh_cards_list(model_type);
     }
@@ -469,7 +565,7 @@ window.rename_card = async function(e, model_type, search_term, model_name, mode
     }
 
     // fill to msg box
-    send_ch_py_msg(msg);
+    const request_id = send_ch_py_msg(msg);
 
     //click hidden button
     js_rename_card_btn.click();
@@ -477,7 +573,7 @@ window.rename_card = async function(e, model_type, search_term, model_name, mode
     //check response msg from python
     let new_py_msg = "";
     try {
-        new_py_msg = await get_new_ch_py_msg();
+        new_py_msg = await get_new_ch_py_msg(5, request_id);
     } catch (error) {
         console.log(error);
         new_py_msg = error;
@@ -486,7 +582,8 @@ window.rename_card = async function(e, model_type, search_term, model_name, mode
     console.log("new_py_msg:");
     console.log(new_py_msg);
 
-    if (new_py_msg === "Done") {
+    const reply_status = extract_ch_py_status(new_py_msg, request_id, "rename_card");
+    if (reply_status === "Done") {
         refresh_cards_list(model_type);
     }
 

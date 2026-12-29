@@ -735,7 +735,7 @@ def check_models_new_version_by_model_types(model_types: list, delay: float = 0.
         if model_type not in mts:
             continue
 
-        model_folders = model.get_model_folders(model_type, include_lycoris=False)
+        model_folders = model.get_configured_model_folders(model_type, include_lycoris=False)
         for model_folder, files in util.scan_folders_safe(
             model_folders,
             scope=f"ch_newver_{model_type}",

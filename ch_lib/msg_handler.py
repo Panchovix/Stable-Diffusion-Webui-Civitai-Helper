@@ -48,7 +48,20 @@ def parse_js_msg(msg):
     return msg_dict
 
 
-def build_py_msg(action:str, content:dict):
+def extract_request_id(msg_dict) -> str | None:
+    """Extract a normalized non-empty request_id from a parsed JS message dict, or None."""
+    if not isinstance(msg_dict, dict):
+        return None
+    raw = msg_dict.get("request_id")
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return cleaned or None
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return str(raw)
+    return None
+
+
+def build_py_msg(action: str, content: dict, request_id: str | None = None):
     """
     build python side msg for sending to js
     parameter: content dict
@@ -66,9 +79,23 @@ def build_py_msg(action:str, content:dict):
         return None
 
     msg = {
-        "action" : action,
-        "content": content
+        "action": action,
+        "content": content,
     }
+    if request_id:
+        msg["request_id"] = request_id
 
     util.printD("End build_msg")
     return json.dumps(msg)
+
+
+def build_action_reply(action: str, status: str, request_id: str | None = None) -> str:
+    """Build a request-correlated JSON reply when request_id is provided, or plain status string otherwise."""
+    if not request_id:
+        return status
+    built = build_py_msg(
+        action,
+        {"status": status, "ok": status == "Done"},
+        request_id=request_id,
+    )
+    return built if built is not None else status

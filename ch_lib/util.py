@@ -479,13 +479,19 @@ def scan_folders_safe(
             **scan_kwargs,
         )
         out: list[tuple[str, list]] = []
+        seen_resolved: set[str] = set()
         for res in scan_results:
             raw_folder = norm_to_raw.get(res.origin, res.origin)
             if res.status in ("ok", "partial_error"):
+                if res.resolved_origin:
+                    res_key = os.path.normcase(os.path.normpath(res.resolved_origin))
+                    if res_key in seen_resolved:
+                        continue
+                    seen_resolved.add(res_key)
                 if res.status == "partial_error":
                     printD(f"Partial scan error on {raw_folder}: {res.detail}")
                 out.append((raw_folder, list(res.items)))
-            else:
+            elif not (res.status == "unavailable" and res.code == "missing"):
                 printD(f"Skipping origin {raw_folder} ({res.status}/{res.code}): {res.detail}")
         return out
 
@@ -493,6 +499,7 @@ def scan_folders_safe(
 
     out = []
     seen_lex: set[str] = set()
+    seen_resolved_fb: set[str] = set()
     for folder in folders:
         if not folder:
             continue
@@ -502,6 +509,9 @@ def scan_folders_safe(
         seen_lex.add(lex)
 
         def _run_fallback(target_folder=folder):
+            if not os.path.isdir(target_folder):
+                return None, [], ""
+            root_real = canonical_file_path(target_folder)
             raw_items, errs = walk_dir_safe(
                 target_folder,
                 allowed_extensions=allowed_extensions,
@@ -509,8 +519,7 @@ def scan_folders_safe(
                 follow_symlinks=follow_symlinks,
             )
             if entry_builder is None:
-                return raw_items, errs
-            root_real = canonical_file_path(target_folder)
+                return raw_items, errs, root_real
             built_items = []
             for raw_item in raw_items:
                 try:
@@ -520,7 +529,7 @@ def scan_folders_safe(
                     continue
                 if built is not None:
                     built_items.append(built)
-            return built_items, errs
+            return built_items, errs, root_real
 
         if stall_timeout is not None or entry_builder is not None:
             box: dict = {}
@@ -540,9 +549,16 @@ def scan_folders_safe(
             if "err" in box:
                 printD(f"Fallback scan failed on {folder}: {box['err']}")
                 continue
-            items, errors = box.get("res", ([], []))
+            items, errors, root_real = box.get("res", (None, [], ""))
         else:
-            items, errors = _run_fallback()
+            items, errors, root_real = _run_fallback()
+
+        if items is None:
+            continue
+        if root_real:
+            if root_real in seen_resolved_fb:
+                continue
+            seen_resolved_fb.add(root_real)
 
         for failed_path, detail in errors:
             printD(f"Skipping unreadable path {failed_path}: {detail}")

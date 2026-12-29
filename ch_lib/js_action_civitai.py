@@ -29,10 +29,16 @@ def open_model_url(msg):
         util.printD("Parsing js ms failed")
         return None
 
+    request_id = msg_handler.extract_request_id(result)
     model_type = result["model_type"]
     search_term = result["search_term"]
     model_path_hint = result.get("model_path")
     canonical_id_hint = result.get("canonical_id")
+
+    def _empty_reply():
+        if request_id:
+            return msg_handler.build_py_msg("open_url", {"url": ""}, request_id=request_id) or ""
+        return ""
 
     model_info = civitai.load_model_info_by_search_term(
         model_type,
@@ -42,16 +48,16 @@ def open_model_url(msg):
     )
     if not model_info:
         util.printD(f"Failed to get model info for {model_type} {search_term}")
-        return ""
+        return _empty_reply()
 
     if "modelId" not in model_info.keys():
         util.printD(f"Failed to get model id from info file for {model_type} {search_term}")
-        return ""
+        return _empty_reply()
 
     model_id = model_info["modelId"]
     if not model_id:
         util.printD(f"model id from info file of {model_type} {search_term} is None")
-        return ""
+        return _empty_reply()
 
     url = f'{civitai.URLS["modelPage"]}{model_id}'
 
@@ -64,10 +70,11 @@ def open_model_url(msg):
         util.printD(f"Open Url: {url}")
         # open url
         webbrowser.open_new_tab(url)
+        output = _empty_reply()
     else:
         util.printD("Send Url to js")
         content["url"] = url
-        output = msg_handler.build_py_msg("open_url", content)
+        output = msg_handler.build_py_msg("open_url", content, request_id=request_id)
 
     util.printD("End open_model_url")
     return output
@@ -383,14 +390,19 @@ def make_new_filename(candidate_file, model_name, new_name):
 def rename_model_by_path(msg):
     """
     Rename a model file and all related ch_helper/
-    preview image files after strict canonical/root/hash revalidation.
+    preview image files after strict canonical/root/hash/snapshot revalidation.
     """
     util.printD("Start rename_model_by_path")
 
     result = msg_handler.parse_js_msg(msg)
+    request_id = msg_handler.extract_request_id(result)
+
+    def _reply(status: str) -> str:
+        return msg_handler.build_action_reply("rename_card", status, request_id=request_id)
+
     entry, err = resolve_entry_from_js_msg(result, destructive=True)
     if entry is None:
-        return err or "Could not rename model."
+        return _reply(err or "Could not rename model.")
 
     model_path = entry.path
     model_name = Path(model_path).stem
@@ -401,13 +413,13 @@ def rename_model_by_path(msg):
         output = f"Cancelled (invalid_name): Invalid new model name '{raw_new_name}'."
         util.error(output)
         util.printD(output)
-        return output
+        return _reply(output)
 
     if new_name == model_name:
         output = f"Cancelled (unchanged): New name matches current name '{model_name}'."
         util.error(output)
         util.printD(output)
-        return output
+        return _reply(output)
 
     # Pre-plan and validate every rename target before modifying disk
     model_files = model.get_model_files_from_model_path(model_path)
@@ -420,22 +432,22 @@ def rename_model_by_path(msg):
             output = f"Cancelled (target_exists): Destination already exists: {new_path}"
             util.error(output)
             util.printD(output)
-            return output
+            return _reply(output)
         planned.append((candidate_file, new_path))
 
     if not planned:
         output = "Cancelled: No valid files to rename."
         util.error(output)
         util.printD(output)
-        return output
+        return _reply(output)
 
-    # Final lexical/symlink/root identity confirmation immediately prior to disk mutation
+    # Final lexical/symlink/root + physical stat snapshot confirmation immediately prior to disk mutation
     ok, identity_err = catalog.verify_entry_identity_live(entry, result.get("model_type"))
     if not ok:
         output = f"Cancelled (identity_changed): {identity_err}"
         util.error(output)
         util.printD(output)
-        return output
+        return _reply(output)
 
     renamed = []
     for candidate_file, new_path in planned:
@@ -448,22 +460,27 @@ def rename_model_by_path(msg):
     util.info(status)
 
     util.printD("End rename_model_by_path")
-    return "Done"
+    return _reply("Done")
 
 
 def remove_model_by_path(msg):
     """
     Remove a model file and all related unshared ch_helper/
-    preview image files after strict lexical/root/symlink/hash revalidation.
+    preview image files after strict lexical/root/symlink/hash/snapshot revalidation.
     For duplicate-card removals, confirms at least one other accessible cataloged
     copy with matching valid SHA256 survives before permitting deletion.
     """
     util.printD("Start remove_model_by_path")
 
     result = msg_handler.parse_js_msg(msg)
+    request_id = msg_handler.extract_request_id(result)
+
+    def _reply(status: str) -> str:
+        return msg_handler.build_action_reply("remove_card", status, request_id=request_id)
+
     entry, err = resolve_entry_from_js_msg(result, destructive=True)
     if entry is None:
-        return err or "Could not remove model."
+        return _reply(err or "Could not remove model.")
 
     model_type = result.get("model_type")
     model_path = entry.path
@@ -474,22 +491,29 @@ def remove_model_by_path(msg):
 
     if is_duplicate_delete:
         effective_hash = (result.get("expected_hash") or "").strip().lower() or parsed.expected_hash
-        survives, surv_err = catalog.has_surviving_duplicate_copy(entry, model_type, effective_hash)
+        raw_hints = result.get("duplicate_peer_paths")
+        candidate_hints = raw_hints if isinstance(raw_hints, (list, tuple)) else None
+        survives, surv_err = catalog.has_surviving_duplicate_copy(
+            entry,
+            model_type,
+            effective_hash,
+            candidate_hints=candidate_hints,
+        )
         if not survives:
             output = f"Cancelled (no_duplicate_survivor): {surv_err}"
             util.error(output)
             util.printD(output)
-            return output
+            return _reply(output)
 
-    # Final lexical/symlink/root identity confirmation immediately prior to disk mutation
+    model_files = model.get_model_files_from_model_path(model_path)
+
+    # Final lexical/symlink/root + physical stat snapshot confirmation immediately prior to disk mutation
     ok, identity_err = catalog.verify_entry_identity_live(entry, model_type)
     if not ok:
         output = f"Cancelled (identity_changed): {identity_err}"
         util.error(output)
         util.printD(output)
-        return output
-
-    model_files = model.get_model_files_from_model_path(model_path)
+        return _reply(output)
 
     removed = []
     for candidate_file in model_files:
@@ -502,4 +526,4 @@ def remove_model_by_path(msg):
     util.info(status)
 
     util.printD("End remove_model_by_path")
-    return "Done"
+    return _reply("Done")

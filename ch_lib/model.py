@@ -108,6 +108,29 @@ def _extra_setting_dirs(opt_key: str) -> list[str]:
     return list(_iter_raw_dirs(raw))
 
 
+def _dedupe_configured_dirs(candidates) -> list[str]:
+    """Deduplicate configured candidate directories without blocking I/O or pre-filtering by scan health."""
+    raw_list = [c for c in _iter_raw_dirs(candidates) if c]
+    if not raw_list:
+        return []
+
+    model_dirs = _get_model_dirs_module()
+    if model_dirs is not None and hasattr(model_dirs, "dedupe_real"):
+        try:
+            return list(model_dirs.dedupe_real(raw_list))
+        except Exception:
+            pass
+
+    out = []
+    seen = set()
+    for path in raw_list:
+        key = util.lexical_file_path(path) or path
+        if key not in seen:
+            seen.add(key)
+            out.append(path)
+    return out
+
+
 def _dedupe_existing_dirs(candidates, role: str | None = None) -> list[str]:
     raw_list = [c for c in _iter_raw_dirs(candidates) if c]
     if not raw_list:
@@ -135,15 +158,14 @@ def _dedupe_existing_dirs(candidates, role: str | None = None) -> list[str]:
     return out
 
 
-def get_model_folders(model_type: str, include_lycoris: bool = True) -> list[str]:
+def _collect_configured_model_folders(model_type: str, include_lycoris: bool = True) -> tuple[list[str], str | None]:
     """
-    Return all currently available directories for `model_type`, combining the
-    default folder, CLI flags (including multi-dir flags), and reForge Settings
-    extra model directories. Evaluated dynamically so Settings edits apply
-    without restarting WebUI.
+    Collect all configured directories for `model_type`, combining the default
+    folder, CLI flags (including multi-dir flags), and reForge Settings extra
+    model directories without performing blocking I/O or health pre-filtering.
     """
     if model_type not in folders:
-        return []
+        return [], None
 
     cmd_opts = getattr(shared, "cmd_opts", None)
     opts = getattr(shared, "opts", None)
@@ -189,12 +211,14 @@ def get_model_folders(model_type: str, include_lycoris: bool = True) -> list[str
             candidates.extend(_extra_setting_dirs("extra_lora_dirs"))
 
         if include_lycoris:
-            candidates.extend(get_model_folders("lycoris", include_lycoris=False))
+            lyco_candidates, _ = _collect_configured_model_folders("lycoris", include_lycoris=False)
+            candidates.extend(lyco_candidates)
 
     elif model_type == "lycoris":
         role = "lora"
         if util.get_opts("ch_dl_lyco_to_lora"):
-            candidates.extend(get_model_folders("lora", include_lycoris=False))
+            lora_candidates, _ = _collect_configured_model_folders("lora", include_lycoris=False)
+            candidates.extend(lora_candidates)
         else:
             candidates.append(os.path.join(MODELS_PATH, "LyCORIS"))
             if cmd_opts is not None:
@@ -254,6 +278,27 @@ def get_model_folders(model_type: str, include_lycoris: bool = True) -> list[str
         if cmd_opts is not None:
             candidates.extend(_iter_raw_dirs(getattr(cmd_opts, "hypernetwork_dir", None)))
 
+    return candidates, role
+
+
+def get_configured_model_folders(model_type: str, include_lycoris: bool = True) -> list[str]:
+    """
+    Return all configured directories for `model_type` without pre-filtering out
+    previously timed-out/degraded roots, so bounded scan coordinators (catalog_scan)
+    can revalidate recovered roots on Refresh while preserving timeout read barriers.
+    """
+    candidates, _role = _collect_configured_model_folders(model_type, include_lycoris=include_lycoris)
+    return _dedupe_configured_dirs(candidates)
+
+
+def get_model_folders(model_type: str, include_lycoris: bool = True) -> list[str]:
+    """
+    Return all currently available directories for `model_type`, combining the
+    default folder, CLI flags (including multi-dir flags), and reForge Settings
+    extra model directories. Evaluated dynamically so Settings edits apply
+    without restarting WebUI.
+    """
+    candidates, role = _collect_configured_model_folders(model_type, include_lycoris=include_lycoris)
     return _dedupe_existing_dirs(candidates, role=role)
 
 
@@ -1037,8 +1082,8 @@ def scan_civitai_info_image_meta():
 
     all_dirs = []
     for model_type in folders:
-        all_dirs.extend(get_model_folders(model_type, include_lycoris=False))
-    directories = _dedupe_existing_dirs(all_dirs)
+        all_dirs.extend(get_configured_model_folders(model_type, include_lycoris=False))
+    directories = _dedupe_configured_dirs(all_dirs)
     util.printD(f"{directories=}")
     for _origin, files in util.scan_folders_safe(
         directories,

@@ -1750,5 +1750,587 @@ class TestAuditC4BrowserFixes(CivitaiHelperBaseTest):
         asyncio.run(scenario())
 
 
+class TestAuditR3RemainingFindings(CivitaiHelperBaseTest):
+    """Covers the 3 remaining Civitai Helper audit findings:
+    1) Concurrent replacement TOCTOU race during duplicate deletion / destructive ops
+    2) Storage timeout recovery on 1st Refresh (single root & multi-root)
+    3) Duplicate survivor st_size pre-filter + group priority & JS/Python request_id correlation
+    """
+
+    def test_r3_toctou_concurrent_replacement_same_size_new_inode_cancels_deletion(self):
+        from modules import model_dirs, shared
+        from ch_lib import catalog, duplicate_check, js_action_civitai as js
+
+        root_a = self.tmp / "driveA" / "loras"
+        root_b = self.tmp / "driveB" / "loras"
+        root_a.mkdir(parents=True)
+        root_b.mkdir(parents=True)
+        shared.opts.data["extra_lora_dirs"] = f"{root_a}\n{root_b}"
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+
+        a = self._write_model_with_info(root_a, "local/item.pt", b"alpha", 801)
+        b = self._write_model_with_info(root_b, "remote/item.pt", b"alpha", 802)
+        orig_sha = _sha256_file(a)
+        orig_ino = a.stat().st_ino
+
+        term = duplicate_check.make_search_term("lora", str(a), orig_sha, model_folder=str(root_a), duplicate_mode=True)
+        msg = json.dumps({
+            "action": "remove_card",
+            "model_type": "lora",
+            "search_term": term,
+            "model_path": str(a),
+            "duplicate_delete": True,
+        })
+
+        # Subcase 1: Concurrent thread atomically replaces A with SAME-SIZE different-inode file while B is being read
+        read_b = threading.Event()
+        synced = threading.Event()
+        real_compute = catalog._compute_file_hash
+
+        def racing_compute(path, *args, **kwargs):
+            if Path(path) == b and not read_b.is_set():
+                read_b.set()
+                if not synced.wait(4.0):
+                    raise RuntimeError("sync thread timeout")
+            return real_compute(path, *args, **kwargs)
+
+        def sync_client():
+            if read_b.wait(4.0):
+                tmp_in = root_a / "incoming.tmp"
+                tmp_in.write_bytes(b"bravo")  # exact same 5-byte length, brand-new inode
+                tmp_in.replace(a)
+            synced.set()
+
+        t = threading.Thread(target=sync_client)
+        t.start()
+        try:
+            with patch.object(catalog, "_compute_file_hash", side_effect=racing_compute), \
+                 patch.object(js.os, "remove") as rm, \
+                 patch.object(js.os, "rename") as mv, \
+                 patch.object(js.util, "info"), \
+                 patch.object(js.util, "error"):
+                reply = js.remove_model_by_path(msg)
+        finally:
+            read_b.set()
+            t.join(5.0)
+
+        self.assertFalse(t.is_alive())
+        self.assertIn("Cancelled (identity_changed)", reply)
+        self.assertEqual(rm.call_args_list, [])
+        self.assertFalse(mv.called)
+        self.assertNotEqual(a.stat().st_ino, orig_ino)
+        self.assertEqual(a.read_bytes(), b"bravo")
+        self.assertEqual(b.read_bytes(), b"alpha")
+
+        # Subcase 2: Different-size replacement during survivor B read also cancels cleanly
+        a.write_bytes(b"alpha")
+        term2 = duplicate_check.make_search_term("lora", str(a), _sha256_file(a), model_folder=str(root_a), duplicate_mode=True)
+        msg2 = json.dumps({
+            "action": "remove_card",
+            "model_type": "lora",
+            "search_term": term2,
+            "model_path": str(a),
+            "duplicate_delete": True,
+        })
+
+        def replace_diff_size(path, *args, **kwargs):
+            if Path(path) == b:
+                tmp_in = root_a / "incoming2.tmp"
+                tmp_in.write_bytes(b"newly synced different length payload")
+                tmp_in.replace(a)
+            return real_compute(path, *args, **kwargs)
+
+        with patch.object(catalog, "_compute_file_hash", side_effect=replace_diff_size), \
+             patch.object(js.os, "remove") as rm2, \
+             patch.object(js.os, "rename") as mv2, \
+             patch.object(js.util, "info"), \
+             patch.object(js.util, "error"):
+            reply2 = js.remove_model_by_path(msg2)
+
+        self.assertIn("Cancelled (identity_changed)", reply2)
+        self.assertEqual(rm2.call_args_list, [])
+        self.assertFalse(mv2.called)
+
+        # Subcase 3: Concurrent replacement also cancels rename_card before os.rename
+        a.write_bytes(b"alpha")
+        term3 = duplicate_check.make_search_term("lora", str(a), _sha256_file(a), model_folder=str(root_a))
+        rename_msg = json.dumps({
+            "action": "rename_card",
+            "model_type": "lora",
+            "search_term": term3,
+            "model_path": str(a),
+            "new_name": "renamed_item",
+        })
+        orig_get_files = js.model.get_model_files_from_model_path
+
+        def replace_before_rename(model_path):
+            files = orig_get_files(model_path)
+            tmp_in = root_a / "incoming3.tmp"
+            tmp_in.write_bytes(b"delta")
+            tmp_in.replace(a)
+            return files
+
+        with patch.object(js.model, "get_model_files_from_model_path", side_effect=replace_before_rename), \
+             patch.object(js.os, "rename") as mv3, \
+             patch.object(js.util, "info"), \
+             patch.object(js.util, "error"):
+            reply3 = js.rename_model_by_path(rename_msg)
+
+        self.assertIn("Cancelled (identity_changed)", reply3)
+        self.assertFalse(mv3.called)
+
+    def test_r3_storage_timeout_recovery_single_and_multi_root_first_refresh(self):
+        import gradio as gr
+        from modules import catalog_scan, model_dirs, shared
+        from ch_lib import civitai, model, sections
+
+        base = Path(self.models_dir / "Stable-diffusion")
+        single_file = base / "a.safetensors"
+        single_file.write_bytes(b"ckpt-single")
+
+        with gr.Blocks(analytics_enabled=False) as demo:
+            sections.get_model_info_by_url_section()
+        refresh_fn = next(
+            b.fn for b in demo.fns.values() if getattr(b.fn, "__name__", "") == "get_model_names_by_input"
+        )
+
+        # Case 1: Single default root hits stall timeout, then recovers on the VERY FIRST Refresh
+        shared.opts.data.update(extra_ckpt_dirs="", dit_checkpoints=False)
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+        catalog_scan.reset_all_state()
+        self.assertEqual([c[0] for c in refresh_fn("ckp", False).choices], ["a.safetensors"])
+
+        gate = threading.Event()
+        entered = threading.Event()
+        orig_realpath = os.path.realpath
+
+        def stalled_single(path, *args, **kwargs):
+            if str(path) == str(single_file):
+                entered.set()
+                gate.wait(timeout=3.0)
+            return orig_realpath(path, *args, **kwargs)
+
+        try:
+            with patch.object(os.path, "realpath", side_effect=stalled_single):
+                timed_out = civitai._filter_catalog_entries("ckp", {}, stall_timeout=0.07)
+                self.assertEqual(timed_out, [])
+                self.assertTrue(entered.wait(1.0))
+                # While worker is STILL stalled in OS I/O, Refresh stays bounded/empty and preserves timeout barrier
+                still_blocked = [c[0] for c in refresh_fn("ckp", False).choices]
+                self.assertEqual(still_blocked, [])
+                self.assertIsNotNone(catalog_scan.find_blocked_origin_for_path(str(single_file)))
+        finally:
+            gate.set()
+
+        # Wait briefly for the stalled worker thread to exit and clear _STALLED_ORIGINS
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            health = [h for h in catalog_scan.get_origin_health("ch_ckp") if h.origin == str(base)]
+            if health and not health[0].in_flight:
+                break
+            time.sleep(0.02)
+
+        # VERY FIRST Refresh MUST recover single default root without resetting catalog_scan state
+        first_refresh_names = [c[0] for c in refresh_fn("ckp", False).choices]
+        self.assertEqual(first_refresh_names, ["a.safetensors"])
+        health_after = [h for h in catalog_scan.get_origin_health("ch_ckp") if h.origin == str(base)]
+        self.assertTrue(health_after and health_after[0].status == "ok")
+
+        # Case 2: Two roots (healthy default + stalled extra) -> extra recovers on the VERY FIRST Refresh
+        extra = self.tmp / "second" / "extra"
+        extra.mkdir(parents=True)
+        extra_sft = extra / "new.sft"
+        extra_sft.write_bytes(b"ckpt-extra")
+        shared.opts.data["extra_ckpt_dirs"] = str(extra)
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+        catalog_scan.reset_all_state()
+
+        done_multi = threading.Event()
+
+        def stalled_extra(path, *args, **kwargs):
+            if str(path) == str(extra_sft):
+                time.sleep(0.22)
+                done_multi.set()
+            return orig_realpath(path, *args, **kwargs)
+
+        with patch.object(os.path, "realpath", side_effect=stalled_extra):
+            res_stall = civitai._filter_catalog_entries("ckp", {}, stall_timeout=0.06)
+            self.assertEqual([e.filename for e in res_stall], ["a.safetensors"])
+            self.assertTrue(done_multi.wait(1.5))
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            h_ext = [h for h in catalog_scan.get_origin_health("ch_ckp") if h.origin == str(extra)]
+            if h_ext and not h_ext[0].in_flight:
+                break
+            time.sleep(0.02)
+
+        first_multi = [c[0] for c in refresh_fn("ckp", False).choices]
+        self.assertEqual(set(first_multi), {"a.safetensors", "new.sft"})
+        h_ext_ok = [h for h in catalog_scan.get_origin_health("ch_ckp") if h.origin == str(extra)]
+        self.assertTrue(h_ext_ok and h_ext_ok[0].status == "ok")
+
+        # Case 3: Single extra root (default folders nonexistent) recovers on 1st Refresh AND stays bounded if still stalled
+        with patch.dict(model.folders, {"ckp": str(self.tmp / "unused")}), \
+             patch.object(model, "MODELS_PATH", str(self.tmp / "missing-defaults")):
+            model_dirs.invalidate_probe_cache(clear_scan_state=True)
+            catalog_scan.reset_all_state()
+
+            done_only = threading.Event()
+
+            def stalled_only(path, *args, **kwargs):
+                if str(path) == str(extra_sft):
+                    time.sleep(0.22)
+                    done_only.set()
+                return orig_realpath(path, *args, **kwargs)
+
+            with patch.object(os.path, "realpath", side_effect=stalled_only):
+                res_only = civitai._filter_catalog_entries("ckp", {}, stall_timeout=0.06)
+                self.assertEqual(res_only, [])
+                self.assertTrue(done_only.wait(1.5))
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                h_only = [h for h in catalog_scan.get_origin_health("ch_ckp") if h.origin == str(extra)]
+                if h_only and not h_only[0].in_flight:
+                    break
+                time.sleep(0.02)
+
+            # If storage is STILL stalled during retry, bounded timeout protection still holds
+            retry_gate = threading.Event()
+
+            def still_stalled(path, *args, **kwargs):
+                if str(path) == str(extra_sft):
+                    retry_gate.wait(timeout=3.0)
+                return orig_realpath(path, *args, **kwargs)
+
+            try:
+                with patch.object(os.path, "realpath", side_effect=still_stalled):
+                    t0 = time.monotonic()
+                    res_retry_stall = civitai._filter_catalog_entries("ckp", {}, stall_timeout=0.06)
+                    elapsed_retry = time.monotonic() - t0
+                    self.assertEqual(res_retry_stall, [])
+                    self.assertLess(elapsed_retry, 0.8)
+                    self.assertIsNotNone(catalog_scan.find_blocked_origin_for_path(str(extra_sft)))
+            finally:
+                retry_gate.set()
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                h_only = [h for h in catalog_scan.get_origin_health("ch_ckp") if h.origin == str(extra)]
+                if h_only and not h_only[0].in_flight:
+                    break
+                time.sleep(0.02)
+
+            # Now recovered: VERY FIRST Refresh restores new.sft
+            first_only = [c[0] for c in refresh_fn("ckp", False).choices]
+            self.assertEqual(first_only, ["new.sft"])
+
+    def test_r3_duplicate_survivor_size_prefilter_and_group_priority(self):
+        from modules import model_dirs, shared
+        from ch_lib import catalog, duplicate_check, js_action_civitai as js
+
+        root_a = self.tmp / "driveA" / "loras"
+        root_b = self.tmp / "driveB" / "loras"
+        root_a.mkdir(parents=True)
+        root_b.mkdir(parents=True)
+        shared.opts.data["extra_lora_dirs"] = f"{root_a}\n{root_b}"
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+
+        # 16 irrelevant models of different byte lengths
+        for n in range(16):
+            self._write_model_with_info(root_a, f"prefix/{n:03d}.pt", b"irrelevant" + bytes([n]) * (n + 2), 900 + n)
+        # 2 unrelated models with the EXACT SAME 4-byte length as the duplicate pair, sorting alphabetically before uniqueB
+        self._write_model_with_info(root_a, "aaa_same_len_1.pt", b"diff", 950)
+        self._write_model_with_info(root_a, "aaa_same_len_2.pt", b"nope", 951)
+
+        x = self._write_model_with_info(root_a, "uniqueA.pt", b"copy", 960)
+        y = self._write_model_with_info(root_b, "uniqueB.pt", b"copy", 961)
+        old_sha = _sha256_file(x)
+
+        term = duplicate_check.make_search_term("lora", str(x), old_sha, model_folder=str(root_a), duplicate_mode=True)
+        msg = json.dumps({
+            "action": "remove_card",
+            "model_type": "lora",
+            "search_term": term,
+            "model_path": str(x),
+            "duplicate_delete": True,
+        })
+
+        reads = []
+        real_compute = catalog._compute_file_hash
+
+        def spy_compute(path, *args, **kwargs):
+            reads.append((Path(path).name, Path(path).stat().st_size))
+            return real_compute(path, *args, **kwargs)
+
+        with patch.object(catalog, "_compute_file_hash", side_effect=spy_compute), \
+             patch.object(js.os, "remove") as rm, \
+             patch.object(js.os, "rename") as mv, \
+             patch.object(js.util, "info"), \
+             patch.object(js.util, "error"):
+            reply = js.remove_model_by_path(msg)
+
+        self.assertEqual(reply, "Done")
+        self.assertFalse(mv.called)
+        self.assertIn(x, [Path(c.args[0]) for c in rm.call_args_list])
+        # ZERO hash reads on differently sized files; duplicate peer y prioritized ahead of same-size unrelated files!
+        self.assertEqual([f for f, sz in reads if sz != 4], [])
+        self.assertEqual(reads, [("uniqueA.pt", 4), ("uniqueB.pt", 4)])
+
+        # When y changes to a different size, ZERO survivor hash reads occur and deletion cancels
+        y.write_bytes(b"different length now")
+        reads.clear()
+        with patch.object(catalog, "_compute_file_hash", side_effect=spy_compute), \
+             patch.object(js.os, "remove") as rm2, \
+             patch.object(js.util, "info"), \
+             patch.object(js.util, "error"):
+            reply_diff_sz = js.remove_model_by_path(msg)
+        self.assertIn("Cancelled (no_duplicate_survivor)", reply_diff_sz)
+        self.assertEqual(rm2.call_args_list, [])
+        self.assertEqual([f for f, sz in reads if sz != 4], [])
+        self.assertNotIn("uniqueB.pt", [f for f, _ in reads])
+
+        # When y has the same 4-byte size but different content, full uncached hash still rejects it
+        y.write_bytes(b"xxxx")
+        reads.clear()
+        with patch.object(catalog, "_compute_file_hash", side_effect=spy_compute), \
+             patch.object(js.os, "remove") as rm3, \
+             patch.object(js.util, "info"), \
+             patch.object(js.util, "error"):
+            reply_same_sz_diff = js.remove_model_by_path(msg)
+        self.assertIn("Cancelled (no_duplicate_survivor)", reply_same_sz_diff)
+        self.assertEqual(rm3.call_args_list, [])
+        self.assertEqual([f for f, sz in reads if sz != 4], [])
+        self.assertIn("uniqueB.pt", [f for f, _ in reads])
+
+    def test_r3_js_request_id_correlation_and_backend_roundtrip(self):
+        from modules import model_dirs, shared
+        from ch_lib import duplicate_check, js_action_civitai as js, msg_handler
+
+        root_a = self.tmp / "driveA" / "loras"
+        root_b = self.tmp / "driveB" / "loras"
+        root_a.mkdir(parents=True)
+        root_b.mkdir(parents=True)
+        shared.opts.data["extra_lora_dirs"] = f"{root_a}\n{root_b}"
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+
+        a = self._write_model_with_info(root_a, "cardA.pt", b"dup-bytes", 1001)
+        b = self._write_model_with_info(root_b, "cardB.pt", b"dup-bytes", 1002)
+        term_a = duplicate_check.make_search_term("lora", str(a), _sha256_file(a), model_folder=str(root_a), duplicate_mode=True)
+
+        # 1) Backend backwards compatibility (no request_id -> plain string) vs correlated JSON (with request_id)
+        with patch.object(js.os, "remove"), patch.object(js.util, "info"), patch.object(js.util, "error"):
+            legacy_reply = js.remove_model_by_path(json.dumps({
+                "action": "remove_card",
+                "model_type": "lora",
+                "search_term": term_a,
+                "model_path": str(a),
+                "duplicate_delete": True,
+            }))
+            self.assertEqual(legacy_reply, "Done")
+
+            corr_done_reply = js.remove_model_by_path(json.dumps({
+                "action": "remove_card",
+                "model_type": "lora",
+                "search_term": term_a,
+                "model_path": str(a),
+                "duplicate_delete": True,
+                "request_id": "req-py-1",
+            }))
+            parsed_done = json.loads(corr_done_reply)
+            self.assertEqual(parsed_done["request_id"], "req-py-1")
+            self.assertEqual(parsed_done["action"], "remove_card")
+            self.assertEqual(parsed_done["content"]["status"], "Done")
+            self.assertTrue(parsed_done["content"]["ok"])
+
+        # Backend cancellation reply also carries request_id
+        shared.opts.data["extra_lora_dirs"] = str(root_a)
+        model_dirs.invalidate_probe_cache(clear_scan_state=True)
+        with patch.object(js.os, "remove"), patch.object(js.util, "info"), patch.object(js.util, "error"):
+            corr_cancel_reply = js.remove_model_by_path(json.dumps({
+                "action": "remove_card",
+                "model_type": "lora",
+                "search_term": term_a,
+                "model_path": str(a),
+                "duplicate_delete": True,
+                "request_id": "req-py-2",
+            }))
+            parsed_cancel = json.loads(corr_cancel_reply)
+            self.assertEqual(parsed_cancel["request_id"], "req-py-2")
+            self.assertEqual(parsed_cancel["action"], "remove_card")
+            self.assertIn("Cancelled (no_duplicate_survivor)", parsed_cancel["content"]["status"])
+            self.assertFalse(parsed_cancel["content"]["ok"])
+
+        # Backend open_model_url and rename_model_by_path also carry request_id
+        shared.opts.data["ch_open_url_with_js"] = True
+        url_reply = js.open_model_url(json.dumps({
+            "action": "open_url",
+            "model_type": "lora",
+            "search_term": term_a,
+            "request_id": "req-url-1",
+        }))
+        parsed_url = json.loads(url_reply)
+        self.assertEqual(parsed_url["request_id"], "req-url-1")
+        self.assertIn("/models/1001", parsed_url["content"]["url"])
+
+        with patch.object(js.os, "rename"), patch.object(js.util, "info"), patch.object(js.util, "error"):
+            rename_reply = js.rename_model_by_path(json.dumps({
+                "action": "rename_card",
+                "model_type": "lora",
+                "search_term": term_a,
+                "new_name": "cardA_renamed",
+                "request_id": "req-ren-1",
+            }))
+            parsed_ren = json.loads(rename_reply)
+            self.assertEqual(parsed_ren["request_id"], "req-ren-1")
+            self.assertEqual(parsed_ren["action"], "rename_card")
+            self.assertEqual(parsed_ren["content"]["status"], "Done")
+
+        # 2) Node VM simulation of real javascript/civitai_helper.js request_id correlation
+        js_path = EXT_ROOT / "javascript" / "civitai_helper.js"
+        node_script = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const code = fs.readFileSync(process.argv[1], 'utf8');
+const first = code.indexOf('function send_ch_py_msg');
+const waitEnd = code.indexOf('}, 1000);', first);
+const boundary = code.indexOf('});', waitEnd) + 3;
+const openStart = code.indexOf('window.open_model_url = async');
+const openEnd = code.indexOf('window.add_trigger_words =', openStart);
+const start = code.indexOf('window.remove_card = async');
+const end = code.indexOf('window.replace_preview =', start);
+if (!(first >= 0 && boundary > waitEnd && waitEnd > first && openStart > boundary && openEnd > openStart && start > openEnd && end > start)) {
+  throw new Error('source layout changed');
+}
+const timer = new Map(); let serial = 0;
+const sent = [], refreshed = [], opened = [];
+const signal = { value: '', dispatchEvent() {} }, input = { value: '', dispatchEvent() {} };
+const app = {
+  querySelector(id) { return id.startsWith('#ch_py_msg') ? signal : input; },
+  getElementById() { return { click() { sent.push(JSON.parse(input.value)); } }; }
+};
+const ctx = {
+  window: { open(u) { opened.push(u); } },
+  stopEvent() {},
+  gradioApp: () => app,
+  confirm: () => true,
+  prompt: () => 'renamed_ok',
+  console: { log() {} },
+  Event: class {},
+  refresh_cards_list(type) { refreshed.push(type); },
+  setInterval(fn) { timer.set(++serial, fn); return serial; },
+  clearInterval(id) { timer.delete(id); }
+};
+vm.runInNewContext(code.slice(first, boundary) + '\n' + code.slice(openStart, openEnd) + '\n' + code.slice(start, end), ctx);
+const tick = () => [...timer.values()].forEach(f => f());
+
+(async function() {
+  // Scenario 1: Request A times out; delayed plain 'Done' AND delayed correlated 'Done' for A must NEVER mark B succeeded!
+  const pa = ctx.window.remove_card({}, 'lora', 'a', 'A', { duplicate_delete: true });
+  const reqA = sent[0].request_id;
+  for (let i = 0; i < 6; i++) tick();
+  const resA = await pa;
+
+  const pb = ctx.window.remove_card({}, 'lora', 'b', 'B', { duplicate_delete: true });
+  const reqB = sent[1].request_id;
+  let bSettledEarly = false;
+  pb.then(() => { bSettledEarly = true; });
+
+  // Uncorrelated plain 'Done' arrives -> ignored and cleared
+  signal.value = 'Done';
+  tick();
+  await Promise.resolve();
+  const afterPlainDone = { bSettledEarly, boxCleared: signal.value === '' };
+
+  // Delayed correlated 'Done' from timed-out Request A arrives -> ignored and cleared
+  signal.value = JSON.stringify({ action: 'remove_card', content: { status: 'Done', ok: true }, request_id: reqA });
+  tick();
+  await Promise.resolve();
+  const afterDelayedA = { bSettledEarly, boxCleared: signal.value === '' };
+
+  // Actual cancelled reply for Request B arrives -> B resolves to false, zero refresh
+  signal.value = JSON.stringify({ action: 'remove_card', content: { status: 'Cancelled (no_duplicate_survivor)', ok: false }, request_id: reqB });
+  tick();
+  const resB = await pb;
+
+  // Scenario 2: Request C receives its own correlated 'Done' reply -> resolves to true and refreshes
+  const pc = ctx.window.remove_card({}, 'lora', 'c', 'C', { duplicate_delete: true });
+  const reqC = sent[2].request_id;
+  signal.value = JSON.stringify({ action: 'remove_card', content: { status: 'Done', ok: true }, request_id: reqC });
+  tick();
+  const resC = await pc;
+
+  // Scenario 3: Out-of-order concurrent requests D and E (E finishes before D)
+  const pd = ctx.window.remove_card({}, 'lora', 'd', 'D', { duplicate_delete: true });
+  const reqD = sent[3].request_id;
+  const pe = ctx.window.remove_card({}, 'ckp', 'e', 'E', { duplicate_delete: true });
+  const reqE = sent[4].request_id;
+  signal.value = JSON.stringify({ action: 'remove_card', content: { status: 'Done', ok: true }, request_id: reqE });
+  tick();
+  const resE = await pe;
+  signal.value = JSON.stringify({ action: 'remove_card', content: { status: 'Cancelled (identity_changed)', ok: false }, request_id: reqD });
+  tick();
+  const resD = await pd;
+
+  // Scenario 4: rename_card ignores mismatched request_id and accepts its own correlated reply
+  const pr = ctx.window.rename_card({}, 'vae', 'r', 'old', 'R');
+  const reqR = sent[5].request_id;
+  signal.value = JSON.stringify({ action: 'rename_card', content: { status: 'Done', ok: true }, request_id: 'wrong-id' });
+  tick();
+  signal.value = JSON.stringify({ action: 'rename_card', content: { status: 'Done', ok: true }, request_id: reqR });
+  tick();
+  await pr;
+
+  // Scenario 5: open_model_url correlates by request_id
+  const pu = ctx.window.open_model_url({}, 'lora', 'u', 'U');
+  const reqU = sent[6].request_id;
+  signal.value = JSON.stringify({ action: 'open_url', content: { url: 'https://civitai.com/models/9999' }, request_id: 'wrong-url-id' });
+  tick();
+  signal.value = JSON.stringify({ action: 'open_url', content: { url: 'https://civitai.com/models/1001' }, request_id: reqU });
+  tick();
+  await pu;
+
+  process.stdout.write(JSON.stringify({
+    uniqueIds: new Set(sent.map(s => s.request_id)).size === sent.length,
+    reqCount: sent.length,
+    resA,
+    afterPlainDone,
+    afterDelayedA,
+    resB,
+    resC,
+    resD,
+    resE,
+    refreshed,
+    opened,
+    activeTimersLeft: timer.size
+  }));
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        proc = subprocess.run(
+            ["/usr/bin/node", "-e", node_script, str(js_path)],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        sim = json.loads(proc.stdout)
+        self.assertTrue(sim["uniqueIds"])
+        self.assertEqual(sim["reqCount"], 7)
+        self.assertFalse(sim["resA"])
+        self.assertEqual(sim["afterPlainDone"], {"bSettledEarly": False, "boxCleared": True})
+        self.assertEqual(sim["afterDelayedA"], {"bSettledEarly": False, "boxCleared": True})
+        self.assertFalse(sim["resB"])
+        self.assertTrue(sim["resC"])
+        self.assertFalse(sim["resD"])
+        self.assertTrue(sim["resE"])
+        self.assertEqual(sim["refreshed"], ["lora", "ckp", "vae"])
+        self.assertEqual(sim["opened"], ["https://civitai.com/models/1001"])
+        self.assertEqual(sim["activeTimersLeft"], 0)
+        self.assertIsNotNone(msg_handler.extract_request_id({"request_id": "abc"}))
+        self.assertIsNone(msg_handler.extract_request_id({"request_id": "   "}))
+        self.assertTrue(b.is_file())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
