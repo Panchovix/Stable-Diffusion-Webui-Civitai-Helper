@@ -54,14 +54,29 @@ def gather_model_data(model_types, cached_hash):
 
     models = {}
 
-    for model_type, model_folder in model.folders.items():
+    for model_type in model.folders:
         if model_type not in model_types:
             continue
 
-        for result in scan_dir(model_folder, model_type, cached_hash):
-            yield result
+        combined = []
+        seen_realpaths = set()
+        for model_folder in model.get_model_folders(model_type, include_lycoris=False):
+            result = []
+            for result in scan_dir(model_folder, model_type, cached_hash):
+                yield result
 
-        models[model_type] = result
+            if isinstance(result, list):
+                for entry in result:
+                    try:
+                        real = os.path.realpath(entry["model_path"])
+                    except OSError:
+                        real = os.path.abspath(entry["model_path"])
+                    if real in seen_realpaths:
+                        continue
+                    seen_realpaths.add(real)
+                    combined.append(entry)
+
+        models[model_type] = combined
 
     yield models
 
@@ -126,7 +141,7 @@ def parse_metadata(model_folder, root, filename, suffix, model_type, cached_hash
     if not description:
         description = ""
 
-    model_path = os.path.join(root, f"{model_name}{model_ext}")
+    model_path = os.path.join(root, f"{model_name}.{model_ext}")
 
     if not os.path.isfile(model_path):
         model_path = model.locate_model_from_partial(root, model_name)
@@ -148,7 +163,7 @@ def parse_metadata(model_folder, root, filename, suffix, model_type, cached_hash
         "subpath": model_path[len(model_folder):],
         "model_type": model_type,
         "hash": sha256,
-        "search_term": make_search_term(model_type, model_path, sha256)
+        "search_term": make_search_term(model_type, model_path, sha256, model_folder=model_folder)
     }
 
     yield metadata
@@ -180,7 +195,7 @@ def get_hash(model_path, model_file, model_type, cached_hash):
         "hyper": "hypernet",
         "lora": "lora",
         "lycoris": "lycoris"
-    }[model_type]
+    }.get(model_type, model_type)
 
     result = None
     for result in util.gen_file_sha256(
@@ -195,11 +210,11 @@ def get_hash(model_path, model_file, model_type, cached_hash):
     yield sha256
 
 
-def make_search_term(model_type, model_path, sha256):
+def make_search_term(model_type, model_path, sha256, model_folder=None):
     """ format search term for the correct model type """
 
-    folder = model.folders[model_type]
-    subpath = model_path[len(folder):]
+    folder = model_folder or model.folders[model_type]
+    subpath = model_path[len(folder):] if model_path.startswith(folder) else os.path.basename(model_path)
     sha256 = sha256.lower()
 
     if not subpath.startswith("/"):

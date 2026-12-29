@@ -18,10 +18,15 @@ from . import util
 
 # this is the default root path
 ROOT_PATH = paths_internal.data_path
+MODELS_PATH = getattr(paths_internal, "models_path", None) or os.path.join(ROOT_PATH, "models")
 
 EXTS = (".bin", ".pt", ".safetensors", ".ckpt", ".gguf", ".zip")
 CIVITAI_EXT = ".info"
 SDWEBUI_EXT = ".json"
+
+_DEFAULT_CONTROLNET_DIR = os.path.join(MODELS_PATH, "ControlNet")
+if not os.path.isdir(_DEFAULT_CONTROLNET_DIR) and os.path.isdir(os.path.join(MODELS_PATH, "Controlnet")):
+    _DEFAULT_CONTROLNET_DIR = os.path.join(MODELS_PATH, "Controlnet")
 
 """
 If command line arguement is used to change model folder,
@@ -31,16 +36,216 @@ folder also need to be in absolute path
 """
 folders = {
     "ti": os.path.join(ROOT_PATH, "embeddings"),
-    "hyper": os.path.join(ROOT_PATH, "models", "hypernetworks"),
-    "ckp": os.path.join(ROOT_PATH, "models", "Stable-diffusion"),
-    "lora": os.path.join(ROOT_PATH, "models", "Lora"),
-    "lycoris": os.path.join(ROOT_PATH, "models", "LyCORIS"),
-    "vae": os.path.join(ROOT_PATH, "models", "VAE"),
+    "hyper": os.path.join(MODELS_PATH, "hypernetworks"),
+    "ckp": os.path.join(MODELS_PATH, "Stable-diffusion"),
+    "lora": os.path.join(MODELS_PATH, "Lora"),
+    "lycoris": os.path.join(MODELS_PATH, "LyCORIS"),
+    "vae": os.path.join(MODELS_PATH, "VAE"),
     # ---
-    "controlnet": os.path.join(ROOT_PATH, "models", "Controlnet"),
-    "detection": os.path.join(ROOT_PATH, "models", "adetailer"),
+    "controlnet": _DEFAULT_CONTROLNET_DIR,
+    "detection": os.path.join(MODELS_PATH, "adetailer"),
     # ---
 }
+
+
+def _iter_raw_dirs(raw):
+    if raw is None:
+        return
+    if isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            yield from _iter_raw_dirs(item)
+        return
+    if isinstance(raw, os.PathLike):
+        raw = os.fspath(raw)
+    if isinstance(raw, str):
+        for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+                s = s[1:-1].strip()
+            if s:
+                yield os.path.expanduser(os.path.expandvars(s))
+
+
+def _first_existing_dir(raw):
+    for candidate in _iter_raw_dirs(raw):
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+
+
+def _get_model_dirs_module():
+    try:
+        from modules import model_dirs
+        return model_dirs
+    except Exception:
+        return None
+
+
+def _extra_setting_dirs(opt_key: str) -> list[str]:
+    model_dirs = _get_model_dirs_module()
+    if model_dirs is not None and hasattr(model_dirs, "extra_setting_dirs"):
+        try:
+            return list(model_dirs.extra_setting_dirs(opt_key))
+        except Exception:
+            pass
+    opts = getattr(shared, "opts", None)
+    if opts is None:
+        return []
+    raw = getattr(opts, opt_key, None)
+    if not raw and isinstance(getattr(opts, "data", None), dict):
+        raw = opts.data.get(opt_key, "")
+    return list(_iter_raw_dirs(raw))
+
+
+def _dedupe_existing_dirs(candidates, role: str | None = None) -> list[str]:
+    raw_list = [c for c in _iter_raw_dirs(candidates) if c]
+    if not raw_list:
+        return []
+
+    model_dirs = _get_model_dirs_module()
+    if model_dirs is not None and hasattr(model_dirs, "filter_available_dirs"):
+        try:
+            return list(model_dirs.filter_available_dirs(raw_list, role=role, warn=False))
+        except Exception:
+            pass
+
+    out = []
+    seen = set()
+    for path in raw_list:
+        if not os.path.isdir(path):
+            continue
+        try:
+            key = os.path.realpath(path)
+        except OSError:
+            key = os.path.abspath(path)
+        if key not in seen:
+            seen.add(key)
+            out.append(path)
+    return out
+
+
+def get_model_folders(model_type: str, include_lycoris: bool = True) -> list[str]:
+    """
+    Return all currently available directories for `model_type`, combining the
+    default folder, CLI flags (including multi-dir flags), and reForge Settings
+    extra model directories. Evaluated dynamically so Settings edits apply
+    without restarting WebUI.
+    """
+    if model_type not in folders:
+        return []
+
+    cmd_opts = getattr(shared, "cmd_opts", None)
+    opts = getattr(shared, "opts", None)
+    model_dirs = _get_model_dirs_module()
+    candidates = []
+    role = None
+
+    primary = folders.get(model_type)
+    if primary:
+        candidates.append(primary)
+
+    if model_type == "ckp":
+        role = "checkpoint"
+        candidates.append(os.path.join(MODELS_PATH, "Stable-diffusion"))
+        if model_dirs is not None and hasattr(model_dirs, "ckpt_extra_dirs"):
+            candidates.extend(model_dirs.ckpt_extra_dirs())
+        else:
+            if cmd_opts is not None:
+                candidates.extend(_iter_raw_dirs(getattr(cmd_opts, "ckpt_dir", None)))
+                candidates.extend(_iter_raw_dirs(getattr(cmd_opts, "ckpt_dirs", None)))
+            candidates.extend(_extra_setting_dirs("extra_ckpt_dirs"))
+
+        if getattr(opts, "dit_checkpoints", False):
+            candidates.append(os.path.join(MODELS_PATH, "diffusion_models"))
+            candidates.append(os.path.join(MODELS_PATH, "unet"))
+            if model_dirs is not None and hasattr(model_dirs, "diffusion_models_dirs"):
+                candidates.extend(model_dirs.diffusion_models_dirs())
+            else:
+                if cmd_opts is not None:
+                    candidates.extend(_iter_raw_dirs(getattr(cmd_opts, "diffusion_models_dir", None)))
+                candidates.extend(_extra_setting_dirs("extra_diffusion_models_dirs"))
+
+    elif model_type == "lora":
+        role = "lora"
+        candidates.append(os.path.join(MODELS_PATH, "Lora"))
+        candidates.append(os.path.join(MODELS_PATH, "loras"))
+        if model_dirs is not None and hasattr(model_dirs, "lora_dirs"):
+            candidates.extend(model_dirs.lora_dirs())
+        else:
+            if cmd_opts is not None:
+                candidates.extend(_iter_raw_dirs(getattr(cmd_opts, "lora_dir", None)))
+                candidates.extend(_iter_raw_dirs(getattr(cmd_opts, "lora_dirs", None)))
+            candidates.extend(_extra_setting_dirs("extra_lora_dirs"))
+
+        if include_lycoris:
+            candidates.extend(get_model_folders("lycoris", include_lycoris=False))
+
+    elif model_type == "lycoris":
+        role = "lora"
+        if util.get_opts("ch_dl_lyco_to_lora"):
+            candidates.extend(get_model_folders("lora", include_lycoris=False))
+        else:
+            candidates.append(os.path.join(MODELS_PATH, "LyCORIS"))
+            if cmd_opts is not None:
+                candidates.extend(_iter_raw_dirs(getattr(cmd_opts, "lyco_dir", None)))
+                candidates.extend(_iter_raw_dirs(getattr(cmd_opts, "lyco_dir_backcompat", None)))
+
+    elif model_type == "vae":
+        role = "vae"
+        candidates.append(os.path.join(MODELS_PATH, "VAE"))
+        candidates.append(os.path.join(MODELS_PATH, "vae"))
+        if model_dirs is not None and hasattr(model_dirs, "vae_dirs"):
+            candidates.extend(model_dirs.vae_dirs())
+        else:
+            if cmd_opts is not None:
+                candidates.extend(_iter_raw_dirs(getattr(cmd_opts, "vae_dir", None)))
+                candidates.extend(_iter_raw_dirs(getattr(cmd_opts, "vae_dirs", None)))
+            candidates.extend(_extra_setting_dirs("extra_vae_dirs"))
+
+    elif model_type == "ti":
+        candidates.append(os.path.join(ROOT_PATH, "embeddings"))
+        if cmd_opts is not None:
+            candidates.extend(_iter_raw_dirs(getattr(cmd_opts, "embeddings_dir", None)))
+        try:
+            import sys
+            sd_hijack = sys.modules.get("modules.sd_hijack")
+            emb_db = getattr(getattr(sd_hijack, "model_hijack", None), "embedding_db", None)
+            emb_dirs = getattr(emb_db, "embedding_dirs", None)
+            if isinstance(emb_dirs, dict):
+                candidates.extend(emb_dirs.keys())
+        except Exception:
+            pass
+
+    elif model_type == "controlnet":
+        role = "controlnet"
+        candidates.append(os.path.join(MODELS_PATH, "ControlNet"))
+        candidates.append(os.path.join(MODELS_PATH, "Controlnet"))
+        if model_dirs is not None and hasattr(model_dirs, "controlnet_extra_dirs"):
+            candidates.extend(model_dirs.controlnet_extra_dirs())
+        else:
+            if cmd_opts is not None:
+                candidates.extend(_iter_raw_dirs(getattr(cmd_opts, "controlnet_dir", None)))
+            candidates.extend(_extra_setting_dirs("control_net_models_path"))
+
+    elif model_type == "detection":
+        role = "detection"
+        candidates.append(os.path.join(MODELS_PATH, "adetailer"))
+        candidates.append(os.path.join(MODELS_PATH, "detection"))
+        if model_dirs is not None and hasattr(model_dirs, "extra_dirs_for_role"):
+            candidates.extend(model_dirs.extra_dirs_for_role("detection"))
+        else:
+            if cmd_opts is not None:
+                candidates.extend(_iter_raw_dirs(getattr(cmd_opts, "detection_dir", None)))
+            candidates.extend(_extra_setting_dirs("extra_detection_dirs"))
+
+    elif model_type == "hyper":
+        candidates.append(os.path.join(MODELS_PATH, "hypernetworks"))
+        if cmd_opts is not None:
+            candidates.extend(_iter_raw_dirs(getattr(cmd_opts, "hypernetwork_dir", None)))
+
+    return _dedupe_existing_dirs(candidates, role=role)
 
 
 class VersionMismatchException(Exception):
@@ -102,40 +307,32 @@ def get_custom_model_folder():
     """
     util.printD("Get Custom Model Folder")
 
-    if hasattr(shared.cmd_opts, "embeddings_dir") and shared.cmd_opts.embeddings_dir and os.path.isdir(shared.cmd_opts.embeddings_dir):
-        folders["ti"] = shared.cmd_opts.embeddings_dir
+    cmd_opts = getattr(shared, "cmd_opts", None)
+    if cmd_opts is None:
+        return
 
-    if hasattr(shared.cmd_opts, "hypernetwork_dir") and shared.cmd_opts.hypernetwork_dir and os.path.isdir(shared.cmd_opts.hypernetwork_dir):
-        folders["hyper"] = shared.cmd_opts.hypernetwork_dir
-
-    if hasattr(shared.cmd_opts, "ckpt_dir") and shared.cmd_opts.ckpt_dir and os.path.isdir(shared.cmd_opts.ckpt_dir):
-        folders["ckp"] = shared.cmd_opts.ckpt_dir
-
-    if hasattr(shared.cmd_opts, "lora_dir") and shared.cmd_opts.lora_dir and os.path.isdir(shared.cmd_opts.lora_dir):
-        folders["lora"] = shared.cmd_opts.lora_dir
-
-    if hasattr(shared.cmd_opts, "vae_dir") and shared.cmd_opts.vae_dir and os.path.isdir(shared.cmd_opts.vae_dir):
-        folders["vae"] = shared.cmd_opts.vae_dir
+    for key, attr in (
+        ("ti", "embeddings_dir"),
+        ("hyper", "hypernetwork_dir"),
+        ("ckp", "ckpt_dir"),
+        ("lora", "lora_dir"),
+        ("vae", "vae_dir"),
+        ("controlnet", "controlnet_dir"),
+        ("detection", "detection_dir"),
+    ):
+        found = _first_existing_dir(getattr(cmd_opts, attr, None))
+        if found:
+            folders[key] = found
 
     if util.get_opts("ch_dl_lyco_to_lora"):
         folders["lycoris"] = folders["lora"]
         return
 
-    try:
-        # pre-1.5.0
-        if os.path.isdir(shared.cmd_opts.lyco_dir):
-            folders["lycoris"] = shared.cmd_opts.lyco_dir
-
-    except AttributeError:
-        try:
-            # sd-webui v1.5.1 added a backcompat option for lyco.
-            if os.path.isdir(shared.cmd_opts.lyco_dir_backcompat):
-                folders["lycoris"] = shared.cmd_opts.lyco_dir_backcompat
-
-        except AttributeError:
-            # v1.5.0 has no options for the Lyco dir:
-            # it is hardcoded as 'os.path.join(paths.models_path, "LyCORIS")'
-            return
+    lyco = _first_existing_dir(getattr(cmd_opts, "lyco_dir", None))
+    if not lyco:
+        lyco = _first_existing_dir(getattr(cmd_opts, "lyco_dir_backcompat", None))
+    if lyco:
+        folders["lycoris"] = lyco
 
 
 def locate_model_from_partial(root, model_name):
@@ -150,6 +347,16 @@ def locate_model_from_partial(root, model_name):
         filename = os.path.join(root, f"{model_name}{ext}")
         if os.path.isfile(filename):
             return filename
+
+    try:
+        for entry in os.listdir(root):
+            base, ext = os.path.splitext(entry)
+            if base == model_name and ext.lower() in EXTS:
+                candidate = os.path.join(root, entry)
+                if os.path.isfile(candidate):
+                    return candidate
+    except OSError:
+        pass
 
     return None
 
@@ -494,21 +701,26 @@ def get_model_names_by_type(model_type:str) -> list:
     return: model name list
     """
 
-    if model_type == "lora" and folders['lycoris']:
-        model_folders = [folders[model_type], folders['lycoris']]
-    else:
-        model_folders = [folders[model_type]]
+    model_folders = get_model_folders(model_type)
 
     # get information from filter
     # only get those model names don't have a civitai model info file
     model_names = []
+    seen_realpaths = set()
     for model_folder in model_folders:
         for root, _, files in os.walk(model_folder, followlinks=True):
             for filename in files:
                 item = os.path.join(root, filename)
                 # check extension
                 _, ext = os.path.splitext(item)
-                if ext in EXTS:
+                if ext.lower() in EXTS:
+                    try:
+                        real = os.path.realpath(item)
+                    except OSError:
+                        real = os.path.abspath(item)
+                    if real in seen_realpaths:
+                        continue
+                    seen_realpaths.add(real)
                     # find a model
                     model_names.append(filename)
 
@@ -523,14 +735,14 @@ def get_model_path_by_type_and_name(model_type:str, model_name:str) -> str:
         util.printD("model name can not be empty")
         return None
 
-    model_folders = [folders.get(model_type, None)]
-
-    if model_folders[0] is None:
+    if model_type not in folders:
         util.printD(f"unknown model_type: {model_type}")
         return None
 
-    if model_type == "lora" and folders['lycoris']:
-        model_folders.append(folders['lycoris'])
+    model_folders = get_model_folders(model_type)
+    if not model_folders:
+        util.printD(f"no existing folders for model_type: {model_type}")
+        return None
 
     # model could be in subfolder, need to walk.
     model_path = util.find_file_in_folders(model_folders, model_name)
@@ -559,35 +771,44 @@ def get_model_path_by_search_term(model_type, search_term):
         util.printD("Unknown model type: " + model_type)
         return None
 
+    if not search_term:
+        return None
+
     # for lora: search_term = subfolderpath + model name + ext + " " + hash.
     #   And it always start with a / even there is no sub folder
     # for ckp: search_term = subfolderpath + model name + ext + " " + hash
     # for ti: search_term = subfolderpath + model name + ext + " " + hash
     # for hyper: search_term = subfolderpath + model name
 
-    # this used to be
-    # `model_sub_path = search_term.split()[0]`
-    # but it was failing on models containing spaces.
-    model_hash = search_term.split()[-1]
-    model_sub_path = search_term.replace(f" {model_hash}", "")
+    parts = search_term.split()
+    if len(parts) > 1 and re.fullmatch(r"[0-9a-fA-F]{8,64}", parts[-1]):
+        model_hash = parts[-1]
+        model_sub_path = search_term[:-(len(model_hash) + 1)]
+    else:
+        model_sub_path = search_term
 
     if model_type == "hyper":
         model_sub_path = f"{search_term}.pt"
 
-    if model_sub_path[:1] == "/":
-        model_sub_path = model_sub_path[1:]
+    model_sub_path = model_sub_path.lstrip("/\\")
+    normalized_sub_path = model_sub_path.replace("\\", os.sep).replace("/", os.sep)
 
-    if model_type == "lora" and folders['lycoris']:
-        model_folders = [folders[model_type], folders['lycoris']]
-    else:
-        model_folders = [folders[model_type]]
+    model_folders = get_model_folders(model_type)
 
+    model_folder = None
+    model_path = None
     for folder in model_folders:
         model_folder = folder
-        model_path = os.path.join(model_folder, model_sub_path)
+        candidate = os.path.join(model_folder, normalized_sub_path)
 
-        if os.path.isfile(model_path):
+        if os.path.isfile(candidate):
+            model_path = candidate
             break
+
+    if not model_path and model_folders and normalized_sub_path:
+        fallback_name = os.path.basename(normalized_sub_path)
+        if fallback_name:
+            model_path = util.find_file_in_folders(model_folders, fallback_name)
 
     msg = util.indented_msg(f"""
         Got following info:
@@ -597,7 +818,7 @@ def get_model_path_by_search_term(model_type, search_term):
     """)
     util.printD(msg)
 
-    if not os.path.isfile(model_path):
+    if not model_path or not os.path.isfile(model_path):
         util.printD(f"Can not find model file: {model_path}")
         return None
 
@@ -779,7 +1000,10 @@ def scan_civitai_info_image_meta():
     output = ""
     count = 0
 
-    directories = [y for x, y in folders.items() if os.path.isdir(y)]
+    all_dirs = []
+    for model_type in folders:
+        all_dirs.extend(get_model_folders(model_type, include_lycoris=False))
+    directories = _dedupe_existing_dirs(all_dirs)
     util.printD(f"{directories=}")
     for directory in directories:
         for root, _, files in os.walk(directory):

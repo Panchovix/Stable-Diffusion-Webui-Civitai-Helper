@@ -80,8 +80,8 @@ def get_model_info_by_url_section():
     def get_model_names_by_input(model_type, empty_info_only):
         names = civitai.get_model_names_by_input(model_type, empty_info_only)
         if util.GRADIO_FALLBACK:
-            return model_name_drop.update(choices=names)
-        return gr.Dropdown(choices=names)
+            return model_name_drop.update(choices=names, value=None)
+        return gr.Dropdown(choices=names, value=None)
 
     no_info_model_names = civitai.get_model_names_by_input("ckp", False)
 
@@ -109,8 +109,13 @@ def get_model_info_by_url_section():
                 model_name_drop = gr.Dropdown(
                     choices=no_info_model_names,
                     label="Model",
-                    value="",
+                    value=None,
                     multiselect=False
+                )
+            with gr.Column(scale=0, min_width=100, elem_classes="justify-bottom"):
+                refresh_model_names_btn = gr.Button(
+                    value="Refresh",
+                    elem_id="ch_refresh_model_names_btn"
                 )
         with gr.Row():
             with gr.Column(scale=2, elem_classes="justify-bottom"):
@@ -136,6 +141,13 @@ def get_model_info_by_url_section():
         outputs=model_name_drop
     )
     empty_info_only_ckb.change(
+        get_model_names_by_input,
+        inputs=[
+            model_type_drop, empty_info_only_ckb
+        ],
+        outputs=model_name_drop
+    )
+    refresh_model_names_btn.click(
         get_model_names_by_input,
         inputs=[
             model_type_drop, empty_info_only_ckb
@@ -373,7 +385,7 @@ def download_section():
             gr.Textbox(
                 value=preview
             ),
-            gr.Checkbox(
+            gr.Row(
                 visible=(state["files_count"][dl_version] > 1)
             ),
             gr.Textbox(
@@ -400,7 +412,7 @@ def download_section():
                 value=preview_url
             )
 
-        return gr.Checkbox(
+        return gr.Textbox(
             value=preview_url
         )
 
@@ -469,7 +481,7 @@ def download_section():
                 dl_version_drop = gr.Dropdown(
                     choices=[],
                     label="Model Version",
-                    value="",
+                    value=None,
                     min_width=320,
                     multiselect=False
                 )
@@ -947,7 +959,7 @@ def download_multiple_section():
             dl_subfolder_drop = gr.Dropdown(
                     choices=[],
                     label="Subfolder",
-                    value="",
+                    value=None,
                     min_width=320,
                     multiselect=False
                 )

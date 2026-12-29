@@ -206,15 +206,20 @@ def calculate_sha256(model_file, use_addnet_hash=False):
     offset = 0
     if use_addnet_hash:
         model_file.seek(0)
-        header= model_file.read(8)
-        offset = int.from_bytes(header, "little") + 8
-        model_file.seek(offset)
+        prefix = model_file.read(9)
+        header_len = int.from_bytes(prefix[:8], "little") if len(prefix) >= 8 else 0
+        if len(prefix) == 9 and prefix[8:] == b"{" and 2 <= header_len <= 100_000_000 and header_len + 8 < size:
+            offset = header_len + 8
+            model_file.seek(offset)
+        else:
+            model_file.seek(0)
 
+    remaining = max(1, size - offset)
     pos = 0
     for block in read_chunks(model_file, size=blocksize):
         pos += len(block)
 
-        percent = (pos - offset) / (size - offset)
+        percent = min(1.0, pos / remaining)
 
         yield (percent, f"hashing model {model_file.name}")
 

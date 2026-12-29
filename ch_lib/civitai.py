@@ -247,15 +247,12 @@ def load_model_info_by_search_term(model_type, search_term):
     # search_term = f"{subfolderpath}{model name}{ext}"
     # And it always start with a / even when there is no sub folder
     base, _ = os.path.splitext(search_term)
-    model_info_base = base
-    if base[:1] == "/":
-        model_info_base = base[1:]
+    model_info_base = base.lstrip("/\\").replace("\\", os.sep).replace("/", os.sep)
 
-    if model_type == "lora" and model.folders['lycoris']:
-        model_folders = [model.folders[model_type], model.folders['lycoris']]
-    else:
-        model_folders = [model.folders[model_type]]
+    model_folders = model.get_model_folders(model_type)
 
+    found = False
+    model_info_filepath = None
     for model_folder in model_folders:
         model_info_filename = f"{model_info_base}{SUFFIX}{model.CIVITAI_EXT}"
         model_info_filepath = os.path.join(model_folder, model_info_filename)
@@ -264,6 +261,14 @@ def load_model_info_by_search_term(model_type, search_term):
 
         if found:
             break
+
+    if not found:
+        model_path = model.get_model_path_by_search_term(model_type, search_term)
+        if model_path:
+            candidate_info, _ = model.get_model_info_paths(model_path)
+            if os.path.isfile(candidate_info):
+                model_info_filepath = candidate_info
+                found = True
 
     if not found:
         util.printD(f"Can not find model info file: {model_info_filepath}")
@@ -280,10 +285,7 @@ def get_model_names_by_type_and_filter(model_type: str, metadata_filter: dict) -
     return: model name list
     """
 
-    if model_type == "lora" and model.folders['lycoris']:
-        model_folders = [model.folders[model_type], model.folders['lycoris']]
-    else:
-        model_folders = [model.folders[model_type]]
+    model_folders = model.get_model_folders(model_type)
 
     # set metadata_filter
     # only get models don't have a civitai info file
@@ -297,10 +299,19 @@ def get_model_names_by_type_and_filter(model_type: str, metadata_filter: dict) -
     # get information from filter
     # only get those model names don't have a civitai model info file
     model_names = []
+    seen_realpaths = set()
     for model_folder in model_folders:
         for root, _, files in os.walk(model_folder, followlinks=True):
             for filename in files:
                 if is_valid_file(root, filename, no_info_only, empty_info_only):
+                    item = os.path.join(root, filename)
+                    try:
+                        real = os.path.realpath(item)
+                    except OSError:
+                        real = os.path.abspath(item)
+                    if real in seen_realpaths:
+                        continue
+                    seen_realpaths.add(real)
                     model_names.append(filename)
 
     return model_names
@@ -316,7 +327,7 @@ def is_valid_file(root, filename, no_info_only, empty_info_only):
     item = os.path.join(root, filename)
     # check extension
     base, ext = os.path.splitext(item)
-    if ext not in model.EXTS:
+    if ext.lower() not in model.EXTS:
         return False
 
     # find a model
@@ -671,7 +682,7 @@ def check_single_model_new_version(root, filename, model_type, delay):
     item = os.path.join(root, filename)
     _, ext = os.path.splitext(item)
 
-    if ext not in model.EXTS:
+    if ext.lower() not in model.EXTS:
         return False
 
     # find a model
@@ -731,27 +742,38 @@ def check_models_new_version_by_model_types(model_types: list, delay: float = 0.
     new_version_ids = []
 
     # walk all models
-    for model_type, model_folder in model.folders.items():
+    seen_realpaths = set()
+    for model_type in model.folders:
         if model_type not in mts:
             continue
 
-        util.printD(f"Scanning path: {model_folder}")
-        for root, _, files in os.walk(model_folder, followlinks=True):
-            for filename in files:
-                version = check_single_model_new_version(root, filename, model_type, delay)
+        for model_folder in model.get_model_folders(model_type, include_lycoris=False):
+            util.printD(f"Scanning path: {model_folder}")
+            for root, _, files in os.walk(model_folder, followlinks=True):
+                for filename in files:
+                    item = os.path.join(root, filename)
+                    try:
+                        real = os.path.realpath(item)
+                    except OSError:
+                        real = os.path.abspath(item)
+                    if real in seen_realpaths:
+                        continue
+                    seen_realpaths.add(real)
 
-                if not version:
-                    continue
+                    version = check_single_model_new_version(root, filename, model_type, delay)
 
-                # model_path, model_id, model_name, version_id, new_version_name, description, downloadUrl, img_url = version
-                version_id = version[3]
+                    if not version:
+                        continue
 
-                if version_id in new_version_ids:
-                    continue
+                    # model_path, model_id, model_name, version_id, new_version_name, description, downloadUrl, img_url = version
+                    version_id = version[3]
 
-                # add to list
-                new_versions.append(version)
-                new_version_ids.append(version_id)
+                    if version_id in new_version_ids:
+                        continue
+
+                    # add to list
+                    new_versions.append(version)
+                    new_version_ids.append(version_id)
 
     return new_versions
 

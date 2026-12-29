@@ -98,14 +98,16 @@ def scan_single_model(filepath, model_type, refetch_old, organize_models, delay)
 
         if not model_info:
             model_info = dummy_model_info(filepath, civitai_hash, model_type)
-            yield True
 
         # if model is lora and not already in a subfolder, move into subfolder based on its type (character,
         # clothing, etc.)
-        if organize_models and model_type in ["lora", "lycoris"]:
-            filepath = civitai.move_model_to_subfolder(filepath, model_info)
+        if organize_models and model_type in ["lora", "lycoris"] and model_info.get("modelId"):
+            moved_path = civitai.move_model_to_subfolder(filepath, model_info)
+            if moved_path:
+                filepath = moved_path
 
-        model.process_model_info(filepath, model_info, model_type, refetch_old=refetch_old)
+        if model_info:
+            model.process_model_info(filepath, model_info, model_type, refetch_old=refetch_old)
 
         # delay before next request, to prevent being treated as a DDoS attack
         time.sleep(delay)
@@ -143,21 +145,31 @@ def scan_model(scan_model_types, refetch_old, organize_models=False, progress=gr
         model_types = [scan_model_types]
 
     models = []
-    for model_type, model_folder in model.folders.items():
+    seen_realpaths = set()
+    for model_type in model.folders:
         if model_type not in model_types:
             continue
 
-        util.printD(f"Scanning path: {model_folder}")
-        for root, _, files in os.walk(model_folder, followlinks=True):
-            for filename in files:
+        for model_folder in model.get_model_folders(model_type, include_lycoris=False):
+            util.printD(f"Scanning path: {model_folder}")
+            for root, _, files in os.walk(model_folder, followlinks=True):
+                for filename in files:
 
-                # check ext
-                filepath = os.path.join(root, filename)
-                _, ext = os.path.splitext(filepath)
-                if ext not in model.EXTS:
-                    continue
+                    # check ext
+                    filepath = os.path.join(root, filename)
+                    _, ext = os.path.splitext(filepath)
+                    if ext.lower() not in model.EXTS:
+                        continue
 
-                models.append((filepath, model_type))
+                    try:
+                        real = os.path.realpath(filepath)
+                    except OSError:
+                        real = os.path.abspath(filepath)
+                    if real in seen_realpaths:
+                        continue
+                    seen_realpaths.add(real)
+
+                    models.append((filepath, model_type))
 
     count = [0, 0]
     total = len(models)
@@ -238,10 +250,14 @@ def dummy_model_info(path, sha256_hash, model_type):
     trained_words = model_info["trainedWords"]
     tags = model_info["tags"]
 
+    _, ext = os.path.splitext(path)
+    if ext.lower() not in (".safetensors", ".sft"):
+        return model_info
+
     try:
         read_metadata = sd_models.read_metadata_from_safetensors(path)
-    except AssertionError:
-        # model is not a safetensors file. This is fine,
+    except (AssertionError, ValueError, OSError):
+        # model is not a readable safetensors file. This is fine,
         # it just doesn't have metadata we can read
         return model_info
 
@@ -260,15 +276,17 @@ def dummy_model_info(path, sha256_hash, model_type):
             # "tags" in this case are just words used in image captions
             # when training the finetune model.
             # They may or may not be useful for prompting
-            for tag in tag_frequency[trained_word].keys():
-                tag = tag.replace(",", "").strip()
-                if tag == "" or tag in tags:
-                    continue
-                tags.append(tag)
+            if isinstance(tag_frequency[trained_word], dict):
+                for tag in tag_frequency[trained_word].keys():
+                    tag = tag.replace(",", "").strip()
+                    if tag == "" or tag in tags:
+                        continue
+                    tags.append(tag)
 
     elif isinstance(tag_frequency, str):
-        word = prefix_re.sub("", trained_word)
-        trained_words.append(word)
+        word = prefix_re.sub("", tag_frequency)
+        if word:
+            trained_words.append(word)
 
     return model_info
 
