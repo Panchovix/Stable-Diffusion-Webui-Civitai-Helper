@@ -439,6 +439,7 @@ def scan_folders_safe(
     prune_others: bool = True,
     entry_builder=None,
     task_key_extra=None,
+    on_error=None,
 ) -> list[tuple[str, list]]:
     """Scan model folders using reForge's bounded catalog_scan when available, or cycle-safe scandir fallback."""
     if not folders:
@@ -489,9 +490,13 @@ def scan_folders_safe(
                         continue
                     seen_resolved.add(res_key)
                 if res.status == "partial_error":
+                    if on_error:
+                        on_error(raw_folder)
                     printD(f"Partial scan error on {raw_folder}: {res.detail}")
                 out.append((raw_folder, list(res.items)))
             elif not (res.status == "unavailable" and res.code == "missing"):
+                if on_error:
+                    on_error(raw_folder)
                 printD(f"Skipping origin {raw_folder} ({res.status}/{res.code}): {res.detail}")
         return out
 
@@ -544,9 +549,13 @@ def scan_folders_safe(
             t.start()
             t.join(timeout=stall_timeout)
             if t.is_alive():
+                if on_error:
+                    on_error(folder)
                 printD(f"Fallback scan timed out after {stall_timeout}s on {folder}")
                 continue
             if "err" in box:
+                if on_error:
+                    on_error(folder)
                 printD(f"Fallback scan failed on {folder}: {box['err']}")
                 continue
             items, errors, root_real = box.get("res", (None, [], ""))
@@ -561,6 +570,8 @@ def scan_folders_safe(
             seen_resolved_fb.add(root_real)
 
         for failed_path, detail in errors:
+            if on_error:
+                on_error(folder)
             printD(f"Skipping unreadable path {failed_path}: {detail}")
         out.append((folder, items))
     return out
@@ -687,6 +698,13 @@ def trim_html(html:str) -> str:
     """ Remove any HTML for a given string and, if needed, replace it with
         a comparable plain-text alternative.
     """
+
+    try:
+        from modules.extra_networks_description import description_text
+    except ImportError:
+        pass  # Older hosts still use the original converter below.
+    else:
+        return description_text(html)
 
     def sub_tag(match):
         tag = match.group(1)

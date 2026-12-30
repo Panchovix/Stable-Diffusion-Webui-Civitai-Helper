@@ -244,11 +244,11 @@ class TestExistingRegressions(CivitaiHelperBaseTest):
 
         def fake_by_hash(h):
             calls.append(h)
-            return None
+            return {}  # confirmed version-by-hash 404
 
         with patch.object(civitai, "get_model_info_by_hash", side_effect=fake_by_hash):
             out1 = list(ac.scan_model(["detection"], refetch_old=False))[-1]
-            self.assertIn("Successfully scanned 1 of 1", out1)
+            self.assertIn("1 not found", out1)
             info_path, sd15_path = model.get_model_info_paths(str(pt_file))
             self.assertTrue(Path(info_path).is_file())
             self.assertTrue(Path(sd15_path).is_file())
@@ -258,7 +258,7 @@ class TestExistingRegressions(CivitaiHelperBaseTest):
 
             # Second scan should skip re-querying Civitai
             out2 = list(ac.scan_model(["detection"], refetch_old=False))[-1]
-            self.assertIn("Successfully scanned 1 of 1", out2)
+            self.assertIn("1 skipped", out2)
             self.assertEqual(len(calls), 1)
 
     def test_reg2_dummy_model_info_corrupt_safetensors_and_tag_frequency(self):
@@ -339,9 +339,9 @@ class TestExistingRegressions(CivitaiHelperBaseTest):
         shared.opts.data["extra_lora_dirs"] = str(ext_lora)
         model_dirs.invalidate_probe_cache(clear_scan_state=True)
 
-        with patch.object(civitai, "get_model_info_by_hash", return_value=None):
+        with patch.object(civitai, "get_model_info_by_hash", return_value={}):
             out = list(ac.scan_model(["lora"], refetch_old=False))[-1]
-        self.assertIn("Successfully scanned 1 of 1", out)
+        self.assertIn("1 not found", out)
 
         info_path, sd15_path = model.get_model_info_paths(str(lora_file))
         self.assertTrue(Path(info_path).is_file())
@@ -1132,7 +1132,7 @@ class TestAuditC2HashCacheAndDuplicates(CivitaiHelperBaseTest):
 
         queried_hashes = []
         with patch.object(util, "gen_file_sha256", side_effect=spy_gen), \
-             patch.object(civitai, "get_model_info_by_hash", side_effect=lambda h: queried_hashes.append(h) or None), \
+             patch.object(civitai, "get_model_info_by_hash", side_effect=lambda h: queried_hashes.append(h) or {}), \
              patch.object(model, "process_model_info"):
             self.assertTrue(list(ac.scan_single_model(str(first), "ckp", False, False, 0))[-1])
             self.assertTrue(list(ac.scan_single_model(str(second), "lora", False, False, 0))[-1])

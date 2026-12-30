@@ -8,10 +8,13 @@ import contextvars
 import os
 import platform
 import time
+import tempfile
+import shutil
 from typing import cast, Literal
+from PIL import Image
 from tqdm import tqdm
 import requests
-import urllib3
+from urllib.parse import urljoin, urlsplit
 from . import util
 
 
@@ -24,9 +27,6 @@ BROWSER_REQUEST_TIMEOUT = 15
 _REQUEST_POLICY: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "ch_request_policy", default=None
 )
-
-# disable ssl warning info
-urllib3.disable_warnings()
 
 
 @contextlib.contextmanager
@@ -66,6 +66,61 @@ def calculate_stepback_delay_seconds(
     return delay
 
 
+class RequestError(Exception):
+    """A safe message and stable category for the scan report."""
+
+    def __init__(self, kind: str, status: int | None = None):
+        self.kind = kind
+        self.status = status
+        super().__init__(f"{kind} (HTTP {status})" if status else kind)
+
+
+def _api_url(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and parts.netloc.lower() in ("civitai.com", "civitai.com:443")
+        and parts.path.startswith(("/api/v1/", "/api/download/"))
+    )
+
+
+def _get(url, headers, timeout, *, api):
+    # Only the official API receives the user's token. Follow download
+    # redirects explicitly, including redirects to non-API paths on this host.
+    outgoing = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+    if _api_url(url):
+        key = (util.get_opts("ch_civiai_api_key") or "").strip() if api else ""
+        auth = f"Bearer {key}" if key else headers.get("Authorization")
+        if auth:
+            outgoing["Authorization"] = auth
+    for _ in range(10):
+        response = requests.get(
+            url, stream=True, verify=True, headers=dict(outgoing), proxies=util.PROXIES,
+            timeout=timeout, allow_redirects=False,
+        )
+        if response.status_code not in (301, 302, 303, 307, 308):
+            return response
+        location = response.headers.get("Location")
+        response.close()
+        if not location:
+            break
+        url = urljoin(url, location)
+        if not _api_url(url):
+            outgoing.pop("Authorization", None)
+    raise requests.TooManyRedirects("Invalid or excessive redirects")
+
+
+def _http_error(status):
+    kind = {
+        401: "Authentication failed", 403: "Access denied", 404: "Not found",
+        408: "Timeout", 429: "Rate limited",
+    }.get(status, "Civitai service error" if status >= 500 else "HTTP error")
+    return RequestError(kind, status)
+
+
 def request_get(
     url:str,
     headers:dict | None=None,
@@ -74,6 +129,8 @@ def request_get(
     max_retries:int | None=None,
     max_total_backoff:float | None=None,
     timeout:float | None=None,
+    api:bool=False,
+    raise_on_error:bool=False,
 ) -> tuple[Literal[True], requests.Response] | tuple[Literal[False], str]:
     """
     Performs a GET request with bounded retries and clean network exception handling.
@@ -101,71 +158,75 @@ def request_get(
     attempt = max(0, int(retries))
     total_backoff = 0.0
 
+    def fail(error):
+        util.printD(f"GET request failed: {error}")
+        if raise_on_error:
+            raise error
+        return False, str(error)
+
     while True:
         try:
-            response = requests.get(
-                url,
-                stream=True,
-                verify=False,
-                headers=headers,
-                proxies=util.PROXIES,
-                timeout=effective_timeout
-            )
-        except (
-            TimeoutError,
-            requests.exceptions.Timeout,
-            requests.exceptions.ConnectionError,
-            requests.exceptions.RequestException,
-        ) as exc:
-            output = f"GET Request failed for {url}: {exc}"
-            util.printD(output)
-            return (False, output)
+            response = _get(url, headers, effective_timeout, api=api)
+        except (TimeoutError, requests.exceptions.Timeout):
+            return fail(RequestError("Timeout"))
+        except (requests.exceptions.RequestException, ValueError):
+            # A requests error may include signed URLs or header values.
+            return fail(RequestError("Network error"))
 
         if response.ok:
-            return (True, response)
-
-        status_code = response.status_code
-        reason = response.reason
-        util.printD(util.indented_msg(
-            f"""
-            GET Request failed with error code:
-            {status_code}: {reason}
-            """
-        ))
-
-        if status_code == 401:
-            return (
-                False,
-                "This download requires Authentication. Please add an API Key to Civitai Helper's settings to continue this download. See [Wiki](https://github.com/zixaphir/Stable-Diffusion-Webui-Civitai-Helper/wiki/Civitai-API-Key) for details on how to create an API Key."
-            )
-
-        if status_code == 416:
+            return True, response
+        status = response.status_code
+        if status == 416 and not api:
             response.raise_for_status()
 
-        is_retryable = status_code in (408, 429) or status_code >= 500
-        if is_retryable and attempt < effective_max_retries:
-            retry_delay = calculate_stepback_delay_seconds(attempt)
-            if effective_max_backoff is not None:
-                remaining_backoff = effective_max_backoff - total_backoff
-                if remaining_backoff <= 0:
-                    return (False, reason)
-                retry_delay = min(retry_delay, remaining_backoff)
-                total_backoff += retry_delay
+        error = _http_error(status)
+        retry_after = getattr(response, "headers", {}).get("Retry-After", "")
+        if hasattr(response, "close"):
+            response.close()
+        if not (status in (408, 429) or status >= 500) or attempt >= effective_max_retries:
+            return fail(error)
 
-            util.printD(f"Retrying after {retry_delay} seconds")
+        retry_delay = calculate_stepback_delay_seconds(attempt)
+        if retry_after:
+            try:
+                retry_delay = max(retry_delay, int(retry_after))
+            except ValueError:
+                # Do not retry earlier than a server-specified HTTP date.
+                return fail(error)
+        if effective_max_backoff is not None and total_backoff + retry_delay > effective_max_backoff:
+            return fail(error)
+        if retry_delay > util.REQUEST_TIMEOUT:
+            return fail(error)
+        util.printD(f"Retrying after {retry_delay} seconds")
+        time.sleep(retry_delay)
+        attempt += 1
+        total_backoff += retry_delay
 
-            if hasattr(response, "close"):
-                try:
-                    response.close()
-                except Exception:
-                    pass
 
-            # Step-back delay to allow for website to recover
-            time.sleep(retry_delay)
-            attempt += 1
-            continue
-
-        return (False, reason)
+def download_preview(url, path):
+    """Validate the complete image before publishing. CDNs may omit Content-Length."""
+    _, response = request_get(url, raise_on_error=True)
+    with response, tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024) as image:
+        try:
+            for chunk in response.iter_content(chunk_size=256 * 1024):
+                image.write(chunk)
+        except requests.exceptions.Timeout:
+            raise RequestError("Timeout") from None
+        except requests.exceptions.RequestException:
+            raise RequestError("Network error") from None
+        size = response.headers.get("Content-Length")
+        if size and not response.headers.get("Content-Encoding") and image.tell() != int(size):
+            raise RequestError("Incomplete image")
+        image.seek(0)
+        try:
+            with Image.open(image) as picture:
+                picture.verify()
+        except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+            raise RequestError("Invalid image") from None
+        image.seek(0)
+        # Never overwrite an image created by the user while downloading.
+        with open(path, "xb") as out:
+            shutil.copyfileobj(image, out)
 
 
 def visualize_progress(percent:int, downloaded:int, total:int, speed:int | float, show_bar=True) -> str:
@@ -240,7 +301,7 @@ def download_progress(
             # 416 - Range Not Satisfiable
 
             if dl_error.response.status_code != 416:
-                util.printD(f"An unhandled error has occurred while requesting data: {dl_error.response.status_cude}.")
+                util.printD(f"An unhandled error has occurred while requesting data: {dl_error.response.status_code}.")
                 raise
 
             util.printD("Could not resume download from existing temporary file. Restarting download.")

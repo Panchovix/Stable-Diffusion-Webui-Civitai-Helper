@@ -30,6 +30,11 @@ def scan_models_section():
                 value=False,
                 elem_id="organize_models"
             )
+            retry_not_found = gr.Checkbox(
+                label="Retry models previously not found on Civitai",
+                value=False,
+                elem_id="ch_retry_not_found"
+            )
             refetch_old_ckb = gr.Checkbox(
                 label="Replace Old Metadata Formats*",
                 value=False,
@@ -59,15 +64,36 @@ def scan_models_section():
         )
 
     # ====events====
-    scan_model_civitai_btn.click(
-        model_action_civitai.scan_model,
+    try:
+        from modules.ui_extra_networks import refresh_card_metadata
+    except ImportError:
+        refresh_card_metadata = None
+
+    def scan_and_refresh(types, refetch, organize, retry, progress=gr.Progress()):
+        changed = yield from model_action_civitai.scan_model(
+            types, refetch, organize, progress=progress, retry_not_found=retry
+        )
+        if changed and refresh_card_metadata:
+            pages = {"ckp": "checkpoints", "lora": "lora", "lycoris": "lora", "ti": "textual_inversion"}
+            affected = {pages[k] for k in changed if k in pages}
+            if affected:
+                refresh_card_metadata(affected, moved_loras="moved_loras" in changed)
+
+    scan = scan_model_civitai_btn.click(
+        scan_and_refresh,
         inputs=[
             scan_model_types_drop,
             refetch_old_ckb,
-            organize_models
+            organize_models,
+            retry_not_found,
         ],
         outputs=scan_model_log_md
     )
+    if refresh_card_metadata:
+        scan.then(
+            fn=None, js="() => { window.extraNetworksSyncCards?.(); }",
+            inputs=[], outputs=[], queue=False, show_progress=False
+        )
 
     # scan_civitai_info_image_meta_btn.click(
     #     model.scan_civitai_info_image_meta,

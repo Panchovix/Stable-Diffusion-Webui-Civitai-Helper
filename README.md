@@ -65,27 +65,21 @@ This extension need to get extra network's cards id. Which is added since **2023
 ### Some of the following information may not up-to-date. Most functionality should be the same or similar, but many changes post-v1.6 have not been documented as of yet. Images may not match 1:1 with the current state of the extension.
 
 ## Scanning Models
-Go to extension tab "Civitai Helper". There is a button called "Scan model".
 
-![](img/extension_tab.jpg)
+Open **Civitai Helper**, select the model types, and click **Scan** to look up local files by hash. Use **Download Model** to download weights. In reForge, select **ckp** for checkpoints. Enabling **Settings → Diffusion models → List diffusion models as checkpoints** also includes diffusion models in the default and additional directories.
 
-Click it and the extension will scan all your models to generate SHA256 hashes, using them to retreive model information and preview images from Civitai.
+Scan keeps the Civitai response in `model.civitai.info` and, when enabled, writes editor fields to `model.json`. Existing cover images take priority. When a scan changes metadata or previews, compatible reForge versions update the cards automatically. On older hosts, use **Refresh** in Extra Networks.
 
-**Scanning takes time, just wait until it finish**
+| Scan result | What to do |
+| --- | --- |
+| Updated or skipped | The metadata was written or already present. The separate preview counts show whether a cover was downloaded, already existed, was filtered, was unavailable or failed. |
+| Partial or failed | Check the issue summary. Run **Scan** again after correcting authentication, connection or storage problems. After a rate limit, wait before retrying. |
+| Not found | Civitai returned 404 for the file hash. A local placeholder is kept. Enable **Retry models previously not found on Civitai** to look these up again. |
+| Filtered | Check the preview rating limit under **Settings → Civitai Helper**. The model can have usable metadata even when no image passes the filter. |
 
-For each model, it will create two files to save all model info from Civitai. These model info files will be `[model_name].civitai.info` and `[model_name].json` in your model folder.
+A normal scan retries incomplete placeholders left by older versions. **Replace Old Metadata Formats** is a separate migration option. It is unnecessary for retrying failed lookups. **Move models into category folders** leaves files with companion metadata or artwork in place so they stay together.
 
-![](img/model_info_file.jpg)
-
-If a model info file already exists, by default it will be skipped. If a model cannot be found in Civitai, a minimal model info file will be created with any information that can be extracted from the model. By default, a model with model pre-existing model info files will not be scanned.
-
-### Adding New Models
-When you want to grab some new models, you can either download them to the appropriate directory yourself or you can use the built-in model [downloader](https://github.com/zixaphir/Stable-Diffusion-Webui-Civitai-Helper#download). If you use the Model Downloader, the model information and preview will also be downloaded, along providing the option to download other files, like the model config or VAE.
-
-If you just want to download the models into the appropriate directories yourself, you can simply run a scan again to get new model's information and preview images, although other files like the model config or VAE may be missing. Only new models will be scanned with default options.
-
-### Update Image Generation Information
-In the same place you can scan a model, you can also scan the model info and the extension will attempt to fill in any missing information from the images themselves. This is a very hit-or-miss process, but if you are trying to get the prompt from an image  the "preview image prompt" button and it fails to work, performing this scan may retrieve the information necessary to fix it.
+In reForge, hover over a card to see the description. The editor displays imported HTML as readable text with paragraph breaks, lists and links. Saving a different field preserves the original description.
 
 ### Automatic Generated Image Metadata
 Automatically adds metadata to any image you generate using the data from `[model_name].civitai.info`. The metadata added closely matches images generated on Civitai's on-site generator. This will make the website automatically detect and link all resources used.
@@ -204,7 +198,7 @@ While many options are provided in the Civitai Helper's extension tab, a dedicat
 The next couple sections explain some of the more advanced option.
 
 ### API Key
-Some models on Civitai require you to be logged in to download them. Unfortunately, it is not currently possible to just enter in your login information with this extension, but with an API Key, you will still be able to download these models. For information on how to generate an API Key for your Civitai account, please see our **[wiki](https://github.com/zixaphir/Stable-Diffusion-Webui-Civitai-Helper/wiki/Civitai-API-Key)**.
+You can add a personal API key under **Settings → Civitai Helper**. Helper uses the [Civitai authorization header](https://developer.civitai.com/site/guide/authentication.md) for lookups over HTTPS on the official API. It strips authorization on redirects outside the API and sends no API key to image hosts. Public files may be available without a key.
 
 ### Proxy
 You may set a proxy for the extension to use and then all requests to civitai will use the proxy.

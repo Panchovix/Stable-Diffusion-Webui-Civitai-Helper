@@ -1,6 +1,8 @@
 """ -*- coding: UTF-8 -*-
 handle msg between js and python side
 """
+from collections import Counter
+from dataclasses import dataclass
 import os
 import time
 import re
@@ -49,173 +51,206 @@ def get_metadata_skeleton():
     return metadata
 
 
-def scan_single_model(filepath, model_type, refetch_old, organize_models, delay):
-    """
-    Gets model info for a model by feeding its sha256 hash into civitai's api
+@dataclass
+class ScanResult:
+    path: str
+    metadata: str = "skipped"
+    issue: str = ""
+    stop: bool = False
+    preview: str = "unavailable"
+    preview_issue: str = ""
+    changed: bool = False
 
-    return: success:bool
-    """
 
-    filename = os.path.basename(filepath)
+def _sidecars(filepath):
+    """Detect actual writes, including a partial write before an I/O failure."""
+    result = []
+    for path in model.get_model_info_paths(filepath):
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            result.append(None)
+        else:
+            result.append((st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return result
 
-    # find a model, get info file
+
+def scan_single_model(filepath, model_type, refetch_old, organize_models, delay, *, retry_not_found=False, result=None):
+    """Keep the progress generator and final bool for callers outside Scan."""
+    if result is None:
+        result = ScanResult(filepath)
     info_file, sd15_file = model.get_model_info_paths(filepath)
+    if not model.metadata_needed(info_file, sd15_file, refetch_old, retry_not_found):
+        yield True
+        return
 
-    output = ""
-
-    use_auto_v3 = util.get_opts("ch_autov3")
-
-    # check info file
-    if model.metadata_needed(info_file, sd15_file, refetch_old):
-        output = f"Creating model info for: {filename}"
-        util.printD(output)
-        yield output
-
-        # get model's sha256
-        result = None
-        for result in util.gen_file_sha256(filepath, model_type=model_type, use_addnet_hash=use_auto_v3):
-            if isinstance(result, tuple):
-                yield result
-
-        sha256_hash = result
-
-        util.printD(f"model action sha256: {sha256_hash}")
-
-        if not sha256_hash:
-            output = f"failed generating SHA256 for model: {filename}"
-            util.printD(output)
-            yield output
-            time.sleep(delay)
+    # A good local version is enough to rebuild a missing WebUI companion.
+    model_info = model.metadata_to_reuse(info_file, refetch_old)
+    if model_info is None:
+        yield f"Looking up {os.path.basename(filepath)}"
+        auto_v3 = util.get_opts("ch_autov3")
+        digest = None
+        for chunk in util.gen_file_sha256(filepath, model_type=model_type, use_addnet_hash=auto_v3):
+            if isinstance(chunk, tuple):
+                yield chunk
+            else:
+                digest = chunk
+        if not digest:
+            result.metadata, result.issue = "failed", "Hash unavailable"
             yield False
             return
 
-        civitai_hash = sha256_hash
-        if use_auto_v3:
-            civitai_hash = sha256_hash[:12]
-
         yield "Requesting model information from Civitai"
-        # use this sha256 to get model info from civitai
-        model_info = civitai.get_model_info_by_hash(civitai_hash)
-
+        lookup_hash = digest[:12] if auto_v3 else digest
+        try:
+            with downloader.request_policy(max_retries=1, max_total_backoff=6, timeout=15):
+                model_info = civitai.get_model_info_by_hash(lookup_hash)
+        finally:
+            time.sleep(delay)
+        if model_info is None:
+            raise downloader.RequestError("Invalid API response")
         if not model_info:
-            model_info = dummy_model_info(filepath, civitai_hash, model_type)
+            # Only an explicit hash lookup 404 creates a persistent local fallback.
+            model_info = dummy_model_info(filepath, lookup_hash, model_type)
+            model_info["lookup_status"] = "not_found"
+            result.metadata = "not found"
+        elif model_info.get("parent_metadata_missing"):
+            result.metadata = "partial"
+            result.issue = model_info.pop("parent_metadata_error", "Missing parent metadata")
+            result.stop = model_info.pop("parent_rate_limited", False)
 
-        # if model is lora and not already in a subfolder, move into subfolder based on its type (character,
-        # clothing, etc.)
-        if organize_models and model_type in ["lora", "lycoris"] and model_info.get("modelId"):
-            moved_path = civitai.move_model_to_subfolder(filepath, model_info)
-            if moved_path:
-                filepath = moved_path
+        if organize_models and model_type in ("lora", "lycoris") and model_info.get("modelId"):
+            moved = civitai.move_model_to_subfolder(filepath, model_info, preserve_companions=True)
+            if moved and moved != filepath:
+                result.path = moved
+                result.changed = True
 
-        if model_info:
-            model.process_model_info(filepath, model_info, model_type, refetch_old=refetch_old)
-
-        # delay before next request, to prevent being treated as a DDoS attack
-        time.sleep(delay)
-
-    else:
-        util.printD(f"Model metadata not needed for {filename}")
-
+    before = _sidecars(result.path)
+    try:
+        with downloader.request_policy(max_retries=1, max_total_backoff=6, timeout=15):
+            model.process_model_info(result.path, model_info, model_type, refetch_old=refetch_old)
+    finally:
+        result.changed |= before != _sidecars(result.path)
+    if result.metadata == "skipped" and result.changed:
+        result.metadata = "updated"
     yield True
 
 
-def scan_model(scan_model_types, refetch_old, organize_models=False, progress=gr.Progress()):
-    """ Scan model to generate SHA256, then use this SHA256 to get model info from civitai
-        return output msg
-    """
-
-    delay = 0.2
-
-    util.printD("Start scan_model")
-    output = ""
-
-    nsfw_preview_threshold = util.get_opts("ch_nsfw_threshold")
-
-    max_size_preview = util.get_opts("ch_max_size_preview")
-
-    # check model types
-    if not scan_model_types:
-        output = "Model Types is None, can not scan."
-        util.printD(output)
-        yield output
+def _scan_entry(result, model_type, refetch_old, organize_models, retry_not_found, progress, tracker):
+    try:
+        for part in scan_single_model(
+            result.path, model_type, refetch_old, organize_models, 0.2,
+            retry_not_found=retry_not_found, result=result,
+        ):
+            if isinstance(part, str):
+                progress(tracker, desc=part, unit="models")
+            elif isinstance(part, tuple):
+                progress(part[0], desc=part[1])
+            elif not part:
+                return
+    except downloader.RequestError as exc:
+        result.metadata, result.issue = "failed", str(exc)
+        result.stop = exc.status == 429
         return
 
-    model_types = scan_model_types
-    if isinstance(scan_model_types, str):
-        # check if type is a string
-        model_types = [scan_model_types]
+    try:
+        with downloader.request_policy(max_retries=1, max_total_backoff=6, timeout=15):
+            stream = civitai.get_preview_image_by_model_path(
+                result.path, util.get_opts("ch_max_size_preview"), util.get_opts("ch_nsfw_threshold"),
+                scan=True,
+            )
+            try:
+                while True:
+                    next(stream)
+            except StopIteration as done:
+                result.preview = done.value or "unavailable"
+    except downloader.RequestError as exc:
+        result.preview = "failed"
+        result.preview_issue = f"Preview: {exc}"
+        result.stop |= exc.status == 429
+    except (OSError, ValueError, TypeError, KeyError):
+        result.preview = "failed"
+        result.preview_issue = "Preview file error"
+    if result.preview == "downloaded":
+        result.changed = True
 
+
+def _summary(total, metadata, previews, issues, folder_errors):
+    processed = sum(metadata.values())
+    lines = [
+        f"**Processed {processed} of {total} models.**",
+        "Metadata · " + " · ".join(f"{metadata[k]} {k}" for k in ("updated", "skipped", "not found", "partial", "failed")),
+        "Previews · " + " · ".join(f"{previews[k]} {k}" for k in ("downloaded", "existing", "filtered", "unavailable", "failed")),
+    ]
+    if folder_errors:
+        lines.append(f"Some folders could not be fully scanned ({folder_errors}). Check the console for paths.")
+    if issues:
+        lines.append("Issues · " + " · ".join(f"{name} ({n})" for name, n in issues.items()))
+    if processed < total:
+        lines.append(f"Scan paused after a rate limit. Remaining models: {total - processed}.")
+    if metadata["not found"]:
+        lines.append("No hash match. Enable **Retry models previously not found on Civitai** to check them again.")
+    if "Authentication failed (HTTP 401)" in issues:
+        lines.append("Check the API key in Settings → Civitai Helper.")
+    if metadata["partial"] or metadata["failed"] or previews["failed"]:
+        lines.append("Run Scan again to retry incomplete results. Existing previews and user edits are kept.")
+    return "\n\n".join(lines)
+
+
+def scan_model(scan_model_types, refetch_old, organize_models=False, progress=gr.Progress(), *, retry_not_found=False):
+    """Report metadata and preview outcomes separately. Return changed page types to the UI."""
+    if not scan_model_types:
+        yield "Select at least one model type."
+        return set()
+    selected = [scan_model_types] if isinstance(scan_model_types, str) else scan_model_types
     models = []
-    seen_lexical = set()
+    seen = set()
+    folder_errors = []
     for model_type in model.folders:
-        if model_type not in model_types:
+        if model_type not in selected:
             continue
-
-        model_folders = model.get_configured_model_folders(model_type, include_lycoris=False)
-        for model_folder, files in util.scan_folders_safe(
-            model_folders,
-            scope=f"ch_scan_{model_type}",
-            allowed_extensions=model.EXTS,
-            follow_symlinks=True,
-            prune_others=True,
+        folders = model.get_configured_model_folders(model_type, include_lycoris=False)
+        for folder, files in util.scan_folders_safe(
+            folders, scope=f"ch_scan_{model_type}", allowed_extensions=model.EXTS,
+            follow_symlinks=True, prune_others=True, on_error=folder_errors.append,
         ):
-            util.printD(f"Scanning path: {model_folder}")
+            util.printD(f"Scanning path: {folder}")
             for filepath in files:
-                lex = util.lexical_file_path(filepath)
-                if lex in seen_lexical:
-                    continue
-                seen_lexical.add(lex)
+                key = util.lexical_file_path(filepath)
+                if key not in seen:
+                    seen.add(key)
+                    models.append((filepath, model_type))
 
-                models.append((filepath, model_type))
-
-    count = [0, 0]
-    total = len(models)
-    for filepath, model_type in models:
-        success = None
-
-        tracker = (count[0], total)
-
-        progress(
-            tracker,
-            desc="Scanning...",
-            unit="models"
-        )
-
-        count[0] = count[0] + 1
-
-        for result in scan_single_model(filepath, model_type, refetch_old, organize_models, delay):
-            if isinstance(result, str):
-                progress(tracker, desc=result, unit="models")
-                continue
-
-            if isinstance(result, tuple):
-                percent, status = result
-                progress(percent, desc=status)
-                continue
-
-            success = result
+    changed = set()
+    metadata, previews, issues = Counter(), Counter(), Counter()
+    for index, (filepath, model_type) in enumerate(models):
+        tracker = (index, len(models))
+        progress(tracker, desc="Scanning...", unit="models")
+        result = ScanResult(filepath)
+        try:
+            _scan_entry(result, model_type, refetch_old, organize_models, retry_not_found, progress, tracker)
+        except (OSError, ValueError, TypeError, KeyError, model.VersionMismatchException) as exc:
+            result.metadata = "failed"
+            result.issue = "File error" if isinstance(exc, OSError) else "Invalid metadata"
+        if result.preview == "unavailable" and result.metadata == "failed" and civitai.preview_exists(result.path):
+            result.preview = "existing"
+        if result.path != filepath:
+            changed.add("moved_loras")
+        if result.changed:
+            changed.add(model_type)
+        metadata[result.metadata] += 1
+        previews[result.preview] += 1
+        for issue in (result.issue, result.preview_issue):
+            if issue:
+                util.printD(f"{filepath}: {issue}")
+                issues[issue] += 1
+        if result.stop:
             break
 
-        if not success:
-            continue
-
-        # set model_count
-        count[1] = count[1] + 1
-
-        # check preview image
-        for _ in civitai.get_preview_image_by_model_path(
-            filepath,
-            max_size_preview,
-            nsfw_preview_threshold
-        ):
-            pass
-
-    # this previously had an image count, but it always matched the model count.
-    output = f"Done. Successfully scanned {count[1]} of {len(models)} models."
-
-    util.printD(output)
-
-    yield output
+    summary = _summary(len(models), metadata, previews, issues, len(set(folder_errors)))
+    util.printD(summary)
+    yield summary
+    return changed
 
 
 def dummy_model_info(path, sha256_hash, model_type):
@@ -227,7 +262,6 @@ def dummy_model_info(path, sha256_hash, model_type):
 
     model_info = get_metadata_skeleton()
 
-    autov2 = sha256_hash[:10]
     filename = os.path.basename(path)
     filesize = os.path.getsize(path) // 1024
 
@@ -239,8 +273,10 @@ def dummy_model_info(path, sha256_hash, model_type):
 
     file_metadata["name"] = filename
     file_metadata["sizeKB"] = filesize
-    file_metadata["hashes"]["SHA256"] = sha256_hash
-    file_metadata["hashes"]["AutoV2"] = autov2
+    if len(sha256_hash) == 64:
+        file_metadata["hashes"] = {"SHA256": sha256_hash, "AutoV2": sha256_hash[:10]}
+    else:
+        file_metadata["hashes"] = {"AutoV3": sha256_hash}
 
     # We can't get data on the model from civitai, but some models
     # do store their training data.

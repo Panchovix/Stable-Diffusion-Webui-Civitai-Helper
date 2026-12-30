@@ -5,7 +5,9 @@ import glob
 import os
 import json
 import re
+import shutil
 import urllib.parse
+import uuid
 from PIL import Image
 import piexif
 import piexif.helper
@@ -415,44 +417,100 @@ def locate_model_from_partial(root, model_name):
     return None
 
 
-def metadata_needed(info_file, sd15_file, refetch_old):
-    """ return True if metadata is needed
-    """
-
-    need_civitai = metadata_needed_for_type(info_file, "civitai", refetch_old)
-    need_sdwebui = metadata_needed_for_type(sd15_file, "sdwebui", refetch_old)
-
-    return need_civitai or need_sdwebui
+def _helper_block(data):
+    extensions = data.get("extensions") if isinstance(data, dict) else None
+    block = extensions.get(util.SHORT_NAME) if isinstance(extensions, dict) else None
+    return block if isinstance(block, dict) else {}
 
 
-def metadata_needed_for_type(path, meta_type, refetch_old):
-    """ return True if metadata is needed for path
-    """
+def is_metadata_skeleton(data):
+    """Recognize explicit Helper placeholders only, never a real version with sparse metadata."""
+    return (
+        isinstance(data, dict)
+        and not data.get("id") and not data.get("modelId")
+        and (data.get("skeleton_file") is True or _helper_block(data).get("skeleton_file") is True)
+    )
 
-    if meta_type == "sdwebui" and not util.get_opts("ch_dl_webui_metadata"):
+
+_MISSING = object()
+
+
+def _read_metadata(path):
+    """Distinguish absent files from unreadable, malformed or unrelated non-object JSON."""
+    if not os.path.isfile(path):
+        return None if os.path.lexists(path) else _MISSING
+    data = load_model_info(path)
+    return data if isinstance(data, dict) else None
+
+
+def _outdated(data, compat_version):
+    version = _helper_block(data).get("version")
+    try:
+        return not version or util.newer_version(compat_version, version)
+    except (ValueError, TypeError):
         return False
 
-    if not os.path.isfile(path):
+
+def metadata_needed(info_file, sd15_file, refetch_old, retry_not_found=False):
+    info = _read_metadata(info_file)
+    if info is _MISSING:
         return True
+    if info is None:
+        raise ValueError("Invalid or unreadable Civitai metadata")
+    if is_metadata_skeleton(info):
+        # A confirmed miss also covers the companion WebUI placeholder.
+        return retry_not_found or info.get("lookup_status") != "not_found"
+    if refetch_old and _outdated(info, util.COMPAT_VERSION_CIVITAI):
+        return True
+    if info.get("parent_metadata_missing") is True:
+        return True
+    if not util.get_opts("ch_dl_webui_metadata"):
+        return False
+    webui = _read_metadata(sd15_file)
+    return (
+        webui is _MISSING or _helper_block(webui).get("skeleton_file") is True
+        or (refetch_old and bool(_helper_block(webui)) and _outdated(webui, util.COMPAT_VERSION_SDWEBUI))
+    )
 
-    if refetch_old:
-        metadata = None
-        with open(path) as file:
-            metadata = json.load(file)
 
-        metadata_version = util.metadata_version(metadata)
+def metadata_to_reuse(info_file, refetch_old):
+    """When only the WebUI companion needs repair, use the local version instead of the API."""
+    info = _read_metadata(info_file)
+    if not isinstance(info, dict) or not info.get("id") or not info.get("modelId"):
+        return None
+    if info.get("parent_metadata_missing") is True or not isinstance(info.get("model"), dict):
+        return None
+    if refetch_old and _outdated(info, util.COMPAT_VERSION_CIVITAI):
+        return None
+    return info
 
-        if not metadata_version:
-            return True
 
-        if meta_type == "civitai":
-            compat_version = util.COMPAT_VERSION_CIVITAI
-        else:
-            compat_version = util.COMPAT_VERSION_SDWEBUI
-
-        return util.newer_version(compat_version, metadata_version)
-
-    return False
+def _merge_recovery(old, fresh):
+    """Retain user fields and other extensions when replacing a Helper placeholder."""
+    merged = {**old, **fresh}
+    for key in ("description", "notes", "activation text", "trainedWords", "preferred weight", "vae", "sd version"):
+        if old.get(key) not in (None, "", []) and not (key == "sd version" and old[key] == "Unknown"):
+            merged[key] = old[key]
+    if "model" in fresh:
+        parent = old.get("model") or {}
+        merged["model"] = {**parent, **fresh["model"]}
+        if parent.get("description"):
+            merged["model"]["description"] = parent["description"]
+    local = {img["url"]: img for img in old.get("images") or []
+             if isinstance(img, dict) and img.get("url") and img.get("local_file")}
+    if local:
+        images = []
+        for image in fresh.get("images") or []:
+            saved = local.pop(image.get("url"), None)
+            images.append({**image, "local_file": saved["local_file"]} if saved else image)
+        merged["images"] = [*images, *local.values()]
+    merged.pop("skeleton_file", None)
+    merged.pop("lookup_status", None)
+    merged["extensions"] = {
+        **fresh["extensions"], **(old.get("extensions") or {}),
+        util.SHORT_NAME: {**_helper_block(old), **_helper_block(fresh)},
+    }
+    return merged
 
 
 def verify_overwrite_eligibility(path, new_data):
@@ -467,14 +525,13 @@ def verify_overwrite_eligibility(path, new_data):
     with open(path, "r") as file:
         old_data = json.load(file)
 
-    if "civitai" in path:
+    if str(path).endswith(".civitai.info"):
         new_id = new_data.get("id", "")
         old_id = old_data.get("id", "")
-        if new_id != old_id:
-            if old_id != "":
-                raise VersionMismatchException(
-                    f"New metadata id ({new_id}) does not match old metadata id ({old_id})"
-                )
+        if old_id and str(new_id) != str(old_id):
+            raise VersionMismatchException(
+                f"New metadata id ({new_id}) does not match old metadata id ({old_id})"
+            )
 
     new_description = new_data.get("description", "")
     old_description = old_data.get("description", "")
@@ -490,8 +547,18 @@ def verify_overwrite_eligibility(path, new_data):
 def write_info(data, path, info_type):
     """ Writes model info to a file """
     util.printD(f"Write model {info_type} info to file: {path}")
-    with open(os.path.realpath(path), 'w') as info_file:
-        info_file.write(json.dumps(data, indent=4))
+    target = os.path.realpath(path)
+    temp = os.path.join(os.path.dirname(target), f".ch-{uuid.uuid4().hex}.tmp")
+    stream = open(temp, "x", encoding="utf-8")
+    try:
+        with stream:
+            json.dump(data, stream, indent=4)
+        if os.path.isfile(target):
+            shutil.copymode(target, temp)
+        os.replace(temp, target)
+    except BaseException:
+        os.unlink(temp)
+        raise
 
 
 def process_model_info(model_path, model_info, model_type="ckp", refetch_old=False):
@@ -515,11 +582,24 @@ def process_model_info(model_path, model_info, model_type="ckp", refetch_old=Fal
         return
 
     info_file, sd15_file = get_model_info_paths(model_path)
-    existing_info = {}
-    try:
-        existing_info = load_model_info(info_file)
-    except:
-        util.printD("No existing model info.")
+    existing_info = _read_metadata(info_file)
+    if existing_info is None:
+        return
+    if existing_info is not _MISSING and is_metadata_skeleton(model_info):
+        if is_metadata_skeleton(existing_info) and model_info.get("lookup_status") == "not_found":
+            write_info({**existing_info, "lookup_status": "not_found"}, info_file, "civitai")
+        return
+    if existing_info is not _MISSING:
+        if not model_info.get("id") or not model_info.get("modelId"):
+            return
+        for key in ("id", "modelId"):
+            if existing_info.get(key) and str(existing_info[key]) != str(model_info.get(key)):
+                util.printD(f"Skipping mismatched {key} in {info_file}")
+                return
+
+    recover_parent = existing_info is not _MISSING and existing_info.get("parent_metadata_missing") is True
+    if recover_parent and model_info.get("parent_metadata_missing") is True:
+        return
 
     clean_html = util.get_opts("ch_clean_html")
 
@@ -559,7 +639,7 @@ def process_model_info(model_path, model_info, model_type="ckp", refetch_old=Fal
                     continue
 
             if url:
-                existing_dl = local_image(existing_info, img)
+                existing_dl = None if existing_info is _MISSING else local_image(existing_info, img)
                 if existing_dl:
                     # Ensure it's set in the new model info.
                     img["local_file"] = existing_dl
@@ -585,33 +665,51 @@ def process_model_info(model_path, model_info, model_type="ckp", refetch_old=Fal
                     img["local_file"] = outpath
                     updated = True
 
-    # civitai model info file
-    if metadata_needed_for_type(info_file, "civitai", refetch_old) or updated:
-        if refetch_old:
-            try:
-                if verify_overwrite_eligibility(info_file, model_info):
-                    write_info(model_info, info_file, "civitai")
+    if updated and existing_info is not _MISSING:
+        by_url = {img["url"]: img for img in existing_info.get("images", []) if img.get("url")}
+        for image in images:
+            if image.get("local_file") and image.get("url"):
+                if image["url"] in by_url:
+                    by_url[image["url"]]["local_file"] = image["local_file"]
+                else:
+                    existing_info.setdefault("images", []).append(image)
 
-            except VersionMismatchException as e:
-                util.printD(f"{e}, aborting")
-                return
-
-        else:
-            write_info(model_info, info_file, "civitai")
+    if existing_info is _MISSING:
+        write_info(model_info, info_file, "civitai")
+    elif is_metadata_skeleton(existing_info):
+        write_info(_merge_recovery(existing_info, model_info), info_file, "civitai")
+    elif recover_parent:
+        # A parent retry must not replace version data or locally downloaded images.
+        recovered = dict(existing_info)
+        recovered.pop("parent_metadata_missing", None)
+        recovered.pop("parent_metadata_error", None)
+        if "creator" in model_info and existing_info.get("creator") in (None, "", "{}", {}):
+            recovered["creator"] = model_info["creator"]
+        recovered["model"] = {**parent, **{k: v for k, v in existing_info["model"].items() if v not in (None, "")}}
+        write_info(recovered, info_file, "civitai")
+    elif refetch_old and _outdated(existing_info, util.COMPAT_VERSION_CIVITAI):
+        if verify_overwrite_eligibility(info_file, model_info):
+            write_info(_merge_recovery(existing_info, model_info), info_file, "civitai")
+    elif updated:
+        write_info(existing_info, info_file, "civitai")
 
     if not util.get_opts("ch_dl_webui_metadata"):
         return
 
-    # Do not overwrite user-created files!
-    # TODO: maybe populate empty fields in existing files?
-    if not metadata_needed_for_type(sd15_file, "sdwebui", refetch_old):
-        util.printD(f"Metadata not needed for: {sd15_file}.")
+    webui = _read_metadata(sd15_file)
+    if webui is None:
+        return
+    if webui is not _MISSING and _helper_block(webui).get("skeleton_file") is not True:
+        if recover_parent and _helper_block(webui) and not webui.get("description") and description:
+            write_info({**webui, "description": description}, sd15_file, "webui")
+        elif refetch_old and _helper_block(webui) and _outdated(webui, util.COMPAT_VERSION_SDWEBUI):
+            process_sd15_info(sd15_file, model_info, parent, model_type, refetch_old, webui)
         return
 
-    process_sd15_info(sd15_file, model_info, parent, model_type, refetch_old)
+    process_sd15_info(sd15_file, model_info, parent, model_type, refetch_old, webui)
 
 
-def process_sd15_info(sd15_file, model_info, parent, model_type, refetch_old):
+def process_sd15_info(sd15_file, model_info, parent, model_type, refetch_old, webui=_MISSING):
     """ Creates/Processes [model_name].json """
 
     # sd v1.5 model info file
@@ -654,8 +752,8 @@ def process_sd15_info(sd15_file, model_info, parent, model_type, refetch_old):
 
     sd_data["sd version"] = sd_version
 
-    for filedata in model_info["files"]:
-        if filedata["type"] == "VAE":
+    for filedata in model_info.get("files") or []:
+        if filedata.get("type") == "VAE" and filedata.get("name"):
             sd_data["vae"] = filedata["name"]
 
     # INFO: On Civitai, all non-checkpoint models can have trained words.
@@ -690,7 +788,10 @@ def process_sd15_info(sd15_file, model_info, parent, model_type, refetch_old):
         model_info.get("skeleton_file", False)
     )
 
-    if refetch_old:
+    if _helper_block(webui):
+        if not is_metadata_skeleton(model_info):
+            write_info(_merge_recovery(webui, sd_data), sd15_file, "webui")
+    elif refetch_old:
         if verify_overwrite_eligibility(sd15_file, sd_data):
             write_info(sd_data, sd15_file, "webui")
     else:

@@ -4,6 +4,7 @@ handle msg between js and python side
 
 import os
 import re
+import requests
 from . import util
 from . import model
 from . import downloader
@@ -61,39 +62,30 @@ NSFW_LEVELS = {
 }
 
 
-def civitai_get(civitai_url: str):
-    """
-    Gets JSON from Civitai.
-    return: dict:json or None
-    """
-
-    util.printD(f"Requesting Civitai: {civitai_url}")
-
-    success, response = downloader.request_get(
-        civitai_url
-    )
-
-    if not success:
-        return None
-
-    # try to get content
-    content = None
+def civitai_get(civitai_url: str, *, strict=False):
+    """Get JSON. Scans need to distinguish a missing model from a failed request."""
     try:
-        content = response.json()
-    except ValueError as e:
-        util.printD(util.indented_msg(
-            f"""
-            Parse response json failed
-            Error: {str(e)}
-            Response: {response.text}
-            """
-        ))
+        _, response = downloader.request_get(civitai_url, api=True, raise_on_error=True)
+        try:
+            with response:
+                content = response.json()
+        except requests.exceptions.Timeout:
+            raise downloader.RequestError("Timeout") from None
+        except ValueError:
+            raise downloader.RequestError("Invalid API response") from None
+        except requests.exceptions.RequestException:
+            raise downloader.RequestError("Network error") from None
+        if not isinstance(content, dict) or not content:
+            raise downloader.RequestError("Invalid API response")
+        return content
+    except downloader.RequestError as exc:
+        if strict:
+            raise
+        util.printD(f"Could not fetch Civitai data: {exc}")
         return None
 
-    return content
 
-
-def append_parent_model_metadata(content):
+def append_parent_model_metadata(content, parent_model=None):
     """
     Some model metadata is stored in a "parent" context.
     When we're fething a model by its hash, we're getting
@@ -107,7 +99,8 @@ def append_parent_model_metadata(content):
     and permissions appended.
     """
     util.printD("Fetching Parent Model Information")
-    parent_model = get_model_info_by_id(content["modelId"])
+    if parent_model is None:
+        parent_model = get_model_info_by_id(content["modelId"])
 
     if not parent_model:
         # Archived models can give the model version information but 404 on the model metadata itself.
@@ -129,35 +122,30 @@ def append_parent_model_metadata(content):
 
 
 def get_model_info_by_hash(model_hash: str):
-    """
-    use this sha256 to get model info from civitai's api
-
-    return:
-        model info dict if a model is found
-        {} if civitai does not have the model
-        None if an error occurs.
-    """
-    util.printD("Request model info from civitai")
-
+    """Fetch a version by hash. Only a 404 on the version means no match."""
     if not model_hash:
-        util.printD("hash is empty")
-        return None
-
+        raise downloader.RequestError("Missing hash")
     try:
-        content = civitai_get(f'{URLS["hash"]}{model_hash}')
-    except Exception as e:
-        util.printD(f"Failed to get model info by hash: {model_hash}")
-        util.printD(f"Error: {str(e)}")
-        return None
+        content = civitai_get(f'{URLS["hash"]}{model_hash}', strict=True)
+    except downloader.RequestError as exc:
+        if exc.status == 404:
+            return {}
+        raise
 
-    if not content:
-        return None
-
-    #util.printD(content)
-
-    content = append_parent_model_metadata(content)
-
-    return content
+    if not (content.get("modelId") and content.get("id") and isinstance(content.get("model"), dict)
+            and isinstance(content.get("files"), list)):
+        raise downloader.RequestError("Invalid API response")
+    try:
+        parent = civitai_get(f'{URLS["modelId"]}{content["modelId"]}', strict=True)
+    except downloader.RequestError as exc:
+        # Archived versions may have a permanently missing parent. Other
+        # failures should be recoverable even if a preview is already usable.
+        parent = {}
+        if exc.status != 404:
+            content["parent_metadata_missing"] = True
+            content["parent_metadata_error"] = str(exc)
+            content["parent_rate_limited"] = exc.status == 429
+    return append_parent_model_metadata(content, parent)
 
 
 def get_model_info_by_id(model_id: str) -> dict:
@@ -382,7 +370,7 @@ def get_model_id_from_url(url: str, include_model_ver=False) -> str:
 def preview_exists(model_path):
     """ Search for existing preview image. return True if it exists, else false """
 
-    previews = model.get_potential_model_preview_files(model_path)
+    previews = model.get_potential_model_preview_files(model_path, all_prevs=True)
 
     for prev in previews:
         if os.path.isfile(prev):
@@ -408,123 +396,77 @@ def get_image_url(img_dict, max_size_preview):
     return url
 
 
-def verify_preview(path, img_dict, max_size_preview, nsfw_preview_threshold):
-    """
-    Downloads a preview image if it meets the user's requirements.
-    """
-
-    img_url = img_dict.get("url", None)
-    if img_url is None:
-        yield (False, None)
-
-    image_rating = img_dict.get("nsfwLevel", 32)
-    if image_rating > 1:
-        util.printD(f"This image is NSFW: {image_rating}")
-        if NSFW_LEVELS[nsfw_preview_threshold] < image_rating:
-            util.printD("Skip NSFW image")
-            yield (False, None)
-
-    preview_type = img_dict.get("type")
-    if preview_type != "image":
-        util.printD(f"Preview is not an image. Found {preview_type} instead. Skipping.")
-        yield (False, None)
-
-    img_url = get_image_url(img_dict, max_size_preview)
-
-    success = False
-    preview_path = ""
-    for result in downloader.dl_file(img_url, file_path=path):
-        if not isinstance(result, str):
-            success, preview_path = result
-            break
-
-        yield result
-
-    if not success:
-        yield (False, None)
-
-    # we only need 1 preview image
-    yield (True, preview_path)
-
-
-# get preview image by model path
-# image will be saved to file, so no return
-def get_preview_image_by_model_path(model_path: str, max_size_preview, nsfw_preview_threshold, preferred_preview=None):
-    """
-    Downloads a preview image for a model if one doesn't already exist.
-    Skips images that are more NSFW than the user's NSFW threshold
-    """
-    util.printD("Downloading model image.")
-
-    if not model_path:
-        util.printD("model_path is empty")
+def verify_preview(path, img_dict, max_size_preview, nsfw_preview_threshold, *, scan=False):
+    """Download only eligible images. A skipped image is not a failed transfer."""
+    if not isinstance(img_dict, dict) or not img_dict.get("url") or img_dict.get("type") != "image":
+        yield False, None
         return
-
-    if not os.path.isfile(model_path):
-        util.printD(f"model_path is not a file: {model_path}")
+    rating = img_dict.get("nsfwLevel")
+    if not isinstance(rating, (float, int)) or rating > NSFW_LEVELS.get(nsfw_preview_threshold, 1):
+        yield False, None
         return
+    url = get_image_url(img_dict, max_size_preview)
+    if scan:
+        downloader.download_preview(url, path)
+        yield True, path
+    else:
+        yield from downloader.dl_file(url, file_path=path)
+
+
+def get_preview_image_by_model_path(model_path: str, max_size_preview, nsfw_preview_threshold, preferred_preview=None, *, scan=False):
+    """Yield download progress and return the final preview outcome to Scan."""
+    if not model_path or not os.path.isfile(model_path):
+        return "unavailable"
+    if preview_exists(model_path):
+        yield "Existing model image found. Skipping."
+        return "existing"
 
     base, _ = os.path.splitext(model_path)
-    preview_path = f"{base}.preview.png"  # TODO png not strictly required
+    preview_path = f"{base}.preview.png"
     info_file = f"{base}{SUFFIX}{model.CIVITAI_EXT}"
-
-    # need to download preview image
-    util.printD(f"Checking preview image for model: {model_path}")
-
-    if preview_exists(model_path):
-        output = "Existing model image found. Skipping."
-        util.printD(output)
-        yield output
-        return
-
-    # load model_info file
     if not os.path.isfile(info_file):
-        return
-
-    try:
-        images = model.load_model_info(info_file)["images"]
-
-    except (KeyError, TypeError):
-        return
+        return "unavailable"
+    info = model.load_model_info(info_file)
+    images = info.get("images") if isinstance(info, dict) else None
+    if not isinstance(images, list):
+        return "unavailable"
 
     if preferred_preview:
-        img_url = preferred_preview
-        for img_dict in images:
-            if img_dict["url"] == preferred_preview:
-                img_url = get_image_url(img_dict, max_size_preview)
+        preferred = next((img for img in images if img.get("url") == preferred_preview), None)
+        url = get_image_url(preferred, max_size_preview) if preferred else preferred_preview
+        for part in downloader.dl_file(url, file_path=preview_path):
+            if isinstance(part, str):
+                yield part
+            elif part[0]:
+                return "downloaded"
+            else:
                 break
 
-        for result in downloader.dl_file(img_url, file_path=preview_path):
-            if isinstance(result, str):
-                yield result
-                continue
-
-            success, msg = result
-
-            if success:
-                return
-
-            util.printD(msg)
-            util.printD("Failed to download preferred preview. Trying to find another")
-
-            break
-
-    for img_dict in images:
-        for result in verify_preview(
-                preview_path, img_dict, max_size_preview, nsfw_preview_threshold
-        ):
-            if not isinstance(result, str):
-                success, _ = result
-                # Only download one image
+    outcome = "unavailable"
+    failure = None
+    for image in images:
+        if not isinstance(image, dict) or not image.get("url") or image.get("type") != "image":
+            continue
+        try:
+            for part in verify_preview(preview_path, image, max_size_preview, nsfw_preview_threshold, scan=scan):
+                if isinstance(part, str):
+                    yield part
+                    continue
+                success, detail = part
                 if success:
-                    return
-
+                    return "downloaded"
+                if detail:
+                    outcome = "failed"
+                elif outcome != "failed":
+                    outcome = "filtered"
                 break
-
-            yield result
-
-    util.printD(f"Could not find any valid preview images for model: {model_path}")
-    yield
+        except downloader.RequestError as exc:
+            if exc.status in (401, 429):
+                raise
+            failure = exc
+    if failure:
+        raise failure
+    return outcome
 
 
 # search local model by version id in 1 folder, no subfolder
@@ -770,13 +712,25 @@ def check_models_new_version_by_model_types(model_types: list, delay: float = 0.
     return new_versions
 
 
-def move_model_to_subfolder(filepath, model_info):
+def _has_companions(path):
+    return any(os.path.lexists(p) for p in (
+        *model.get_model_info_paths(path),
+        *model.get_potential_model_preview_files(path, all_prevs=True),
+    ))
+
+
+def move_model_to_subfolder(filepath, model_info, *, preserve_companions=False):
     model_id = model_info.get("modelId", "") if isinstance(model_info, dict) else ""
 
     if model_id == "":
         return None
 
-    content = civitai_get(f'{URLS["modelId"]}{model_id}')
+    # A recovery scan must not separate a model from its user metadata.
+    if preserve_companions and _has_companions(filepath):
+        return filepath
+    content = model_info.get("model") or {}
+    if "tags" not in content:
+        content = civitai_get(f'{URLS["modelId"]}{model_id}')
     if not content or not isinstance(content, dict):
         return filepath
 
@@ -809,7 +763,7 @@ def move_model_to_subfolder(filepath, model_info):
 
             # move the file to the new folder without ever overwriting an existing destination
             new_filepath = os.path.join(new_folder_path, os.path.basename(filepath))
-            if os.path.lexists(new_filepath):
+            if os.path.lexists(new_filepath) or (preserve_companions and _has_companions(new_filepath)):
                 util.printD(f"Destination already exists; skipping move without overwriting: {new_filepath}")
                 return filepath
 
