@@ -5,6 +5,7 @@ handle msg between js and python side
 import os
 import re
 import requests
+from urllib.parse import parse_qs, urlsplit
 from . import util
 from . import model
 from . import downloader
@@ -332,38 +333,29 @@ def get_model_names_by_input(model_type, empty_info_only):
 
 # get id from url
 def get_model_id_from_url(url: str, include_model_ver=False) -> str | tuple[str, str | None] | None:
-    """ return: model_id from civitai url """
-    util.printD("Run get_model_id_from_url")
-    model_id = None
-    model_version_id = None
-
+    """Extract the model ID and, for downloads, the exact optional version."""
     if not url:
-        util.printD("url or model id can not be empty")
         return None
 
+    url = url.strip()
     if url.isnumeric():
         return (url, None) if include_model_ver else url
 
-    model_m = re.search(r"/models/(\d+)", url)
-    ver_m = re.search(r"modelVersionId=(\d+)", url)
-
     try:
-        if model_m.group(1):
-            model_id = model_m.group(1)
-    except AttributeError:
-        util.printD("There is no model id in this url")
+        parts = urlsplit(url)
+    except ValueError:
         return None
-
-    try:
-        if ver_m.group(1):
-            model_version_id = ver_m.group(1)
-    except AttributeError:
-        pass
-
+    match = re.search(r"/models/(\d+)", parts.path)
+    if not match:
+        return None
+    model_id = match.group(1)
     if not include_model_ver:
         return model_id
 
-    return (model_id, model_version_id)
+    # Keep malformed or empty explicit IDs distinct from an unversioned link.
+    version_ids = parse_qs(parts.query, keep_blank_values=True).get("modelVersionId")
+    version_id = version_ids[0] if version_ids else None
+    return model_id, version_id
 
 
 def preview_exists(model_path):

@@ -266,6 +266,13 @@ def _download_fields(prefix):
     return directory, subfolder
 
 
+def _download_version(model_info, version_id):
+    versions = model_info.get("modelVersions") or []
+    if version_id is None:
+        return versions[0] if versions else None
+    return next((v for v in versions if str(v.get("id")) == version_id), None)
+
+
 def download_section():
     """ Download Models Section """
 
@@ -297,11 +304,12 @@ def download_section():
     })
 
     def get_model_info_by_url(url, directory_id, subfolder):
-        model_id = civitai.get_model_id_from_url(url)
-        data = model_action_civitai.get_model_info_by_id(model_id)
-
-        if not data or not data["version_strs"]:
-            gr.Warning("No supported model versions found. Check the Civitai URL.")
+        model_id, requested = civitai.get_model_id_from_url(url, include_model_ver=True) or (None, None)
+        data = model_action_civitai.get_model_info_by_id(model_id) if model_id else None
+        selected = _download_version(data["model_info"], requested) if data else None
+        if not selected:
+            gr.Warning("The requested version is unavailable. Check the Civitai URL." if requested is not None
+                       else "No supported model versions found. Check the Civitai URL.")
             return [{}, "", "", gr.update(choices=[], value=None), gr.update(choices=["/"], value="/"),
                     gr.update(choices=[], value=None), gr.update(visible=False)]
 
@@ -351,7 +359,7 @@ def download_section():
 
         return [
             state, data["model_name"], data["model_info"]["type"], directory, folder,
-            gr.update(choices=version_strs, value=version_strs[0]), gr.update(visible=True),
+            gr.update(choices=version_strs, value=f"{selected['name']}_{selected['id']}"), gr.update(visible=True),
         ]
 
     def download_selected(state, directory_id, *args):
@@ -363,7 +371,11 @@ def download_section():
         )
 
     def update_dl_inputs(state, dl_version, dl_preview_index):
-        if not dl_version or dl_version not in state.get("filenames", {}):
+        if not dl_version:
+            # A failed lookup must not leave the previous name or previews on screen.
+            return [gr.update(), "", "", [], "", gr.update(visible=False), "",
+                    *(gr.update() for _ in ch_output_add)]
+        if dl_version not in state.get("filenames", {}):
             return [gr.update()] * len(ver_outputs)
         filename = state["filenames"][dl_version]
 
@@ -832,6 +844,7 @@ def download_multiple_section():
         entries_txt = entries_txt.strip()
         entries = entries_txt.split("\n")
         dls = []
+        download_results = []
 
         nsfw_preview_threshold = util.get_opts("ch_nsfw_threshold")
 
@@ -878,8 +891,6 @@ def download_multiple_section():
                 "filetypes": None
             }
 
-            model_version = None
-
             if options["all_versions"]:
                 for model_version in model_info["modelVersions"]:
                     dl_version = append_model_version_info(dl.copy(), model_version)
@@ -887,19 +898,10 @@ def download_multiple_section():
 
                 continue
 
-            try:
-                if model_version_id:
-                    for version in model_info["modelVersions"]:
-                        if f"{version['id']}" == model_version_id:
-                            model_version = version
-                            break
-
-            except KeyError:
-                util.printD(f"Failed to find a model version for model {model_id}")
-                continue
-
+            model_version = _download_version(model_info, model_version_id)
             if not model_version:
-                model_version = model_info["modelVersions"][0]
+                download_results.append(f"{dl['model_name']}: requested version unavailable. Skipped.")
+                continue
 
             dl = append_model_version_info(dl, model_version)
             if not dl:
@@ -909,7 +911,6 @@ def download_multiple_section():
 
         i = 0
         count = len(dls)
-        download_results = []
         for dl in dls:
             i = i + 1
             progress = None

@@ -68,6 +68,34 @@ class DownloadDirectoryTests(CivitaiHelperBaseTest):
             "Skip", None, True, True, True, directory_id=key
         ))[-1]
 
+    def test_version_link_selects_matching_files_even_when_it_is_not_first(self):
+        self.info["modelVersions"].insert(0, dict(self.version, name="other", id=250,
+            files=[dict(self.files[0], name="other.safetensors")]))
+        ui = self.callbacks()
+        url = "https://civitai.com/models/777/demo"
+        self.assertEqual(ui["get_model_info_by_url"](url, None, "/")[5]["value"], "other_250")
+        link = url + "?foo=1&modelVersionId=25#images"
+        state, _, _, _, _, version, _ = ui["get_model_info_by_url"](link, None, "/")
+        self.assertEqual(version["value"], "v1_25")
+        self.assertEqual(state["filenames"][version["value"]], "example.v1.safetensors")
+        list(self.callbacks(batch=True)["download_all_action"](link))
+        self.assertTrue((self.primary / "example.v1.safetensors").is_file())
+        self.assertFalse((self.primary / "other.safetensors").exists())
+
+    def test_unavailable_version_clears_single_and_skips_batch_instead_of_downloading_latest(self):
+        ui, batch = self.callbacks(), self.callbacks(batch=True)
+        for version_id in ("404", "25bad", ""):
+            with self.subTest(version_id=version_id), patch("gradio.Warning"):
+                url = f"https://civitai.com/models/777?modelVersionId={version_id}"
+                state, _, _, _, _, version, files = ui["get_model_info_by_url"](url, None, "/")
+                self.assertEqual(state, {})
+                self.assertIsNone(version["value"])
+                self.assertFalse(files["visible"])
+                cleared = ui["update_dl_inputs"](state, version["value"], 0)
+                self.assertEqual(cleared[1:5], ["", "", [], ""])
+                self.assertIn("requested version unavailable", list(batch["download_all_action"](url))[-1])
+        self.request.assert_not_called()
+
     def test_file_checkboxes_have_distinct_names_and_only_model_is_mandatory(self):
         import gradio as gr
         from ch_lib import sections
