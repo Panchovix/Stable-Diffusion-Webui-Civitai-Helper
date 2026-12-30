@@ -128,12 +128,13 @@ This data can be accessed by clicking the metadata button on the model card.
 ![](img/webui_metadata_button.png)
 
 ## Download
-To download a model by Civitai Model Page's Url, you need 3 steps:
-* Fill the Civitai URL or Model ID
-* Click "Get Model Info by Civitai Url.
-* It will fill in the details automatically, but you can change several options if you need to, including the model version, which subfolder to download the model to, and which optional files to download with the model, if any.
-  * If you need to add more sub-folders, you must do this by navigating to the model directory on the system running your webui version.
-* Click download.
+1. Paste the model URL or ID and click **Get Model Info by Civitai Url**.
+2. Choose a version, **Download directory**, and **Subfolder**. The initial directory is the existing default for that model type. A slash saves directly in that directory. Choose a listed subfolder or enter a relative name to create one.
+3. Check the files and click **Download Model**. The weights keep their file extension. The model, metadata and preview share a directory. **Download All Files** preserves the original names of unrecognized companion files. A file explicitly marked as a VAE still uses the configured VAE folder.
+
+For an external Anima library, add its `diffusion_models` directory to **Additional diffusion models directories** in reForge Settings. Enable **List diffusion models as checkpoints**, apply the settings and fetch model info again. Select that directory and choose **Anima** under **Subfolder**. Civitai's Checkpoint category also appears as `ckp` in the scanner.
+
+In **Batch Download**, click **Detect Model Type** before **Add to Batch** to choose a directory. The `::Directory=` value identifies that configured path even if the list changes order. Entries without it keep the default destination. If a selected external directory is removed from Settings or becomes unavailable, reconnect it or select a new destination before retrying.
 
 ![](img/download_section.png)
 

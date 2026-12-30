@@ -4,6 +4,7 @@ Sections for civitai_helper tab.
 
 import gradio as gr
 from . import model
+from . import download_paths
 from . import js_action_civitai
 from . import model_action_civitai
 from . import civitai
@@ -234,6 +235,37 @@ def filter_previews(previews):
 
     return images
 
+
+def _download_choices(model_type, directory_id, subfolder):
+    choices = download_paths.directory_choices(model_type)
+    if directory_id not in {key for _, key in choices}:
+        directory_id = choices[0][1]
+        subfolder = "/"
+    folders = download_paths.subfolders(model_type, directory_id)
+    return (
+        gr.update(choices=choices, value=directory_id),
+        gr.update(choices=folders, value=subfolder if subfolder in folders else "/"),
+    )
+
+
+def _change_download_directory(state, directory_id):
+    folders = download_paths.subfolders(state["model_type"], directory_id) if state.get("model_type") else ["/"]
+    return gr.update(choices=folders, value="/")
+
+
+def _download_fields(prefix):
+    with gr.Row():
+        directory = gr.Dropdown(
+            choices=[], value=None, label="Download directory", interactive=True,
+            scale=2, min_width=320, elem_id=f"{prefix}_directory",
+        )
+        subfolder = gr.Dropdown(
+            choices=["/"], value="/", label="Subfolder", interactive=True,
+            min_width=180, allow_custom_value=True, elem_id=f"{prefix}_subfolder",
+        )
+    return directory, subfolder
+
+
 def download_section():
     """ Download Models Section """
 
@@ -264,33 +296,30 @@ def download_section():
         "filtered_previews": []
     })
 
-    def get_model_info_by_url(url, subfolder):
+    def get_model_info_by_url(url, directory_id, subfolder):
         model_id = civitai.get_model_id_from_url(url)
         data = model_action_civitai.get_model_info_by_id(model_id)
 
-        if not data:
-            return None
+        if not data or not data["version_strs"]:
+            gr.Warning("No supported model versions found. Check the Civitai URL.")
+            return [{}, "", "", gr.update(choices=[], value=None), gr.update(choices=["/"], value="/"),
+                    gr.update(choices=[], value=None), gr.update(visible=False)]
 
         state = {
-            "model_info": {},
+            "model_type": data["model_type"],
+            "model_info": data["model_info"],
             "filenames": {},
             "base_models": {},
-            "previews": {},
+            "previews": data["previews"],
             "files": {},
             "files_count": {},
-            "filtered_previews": []
+            "filtered_previews": [],
         }
 
-        state["model_info"] = data["model_info"]
-        state["previews"] = data["previews"]
-
-        subfolders = sorted(data["subfolders"])
+        directory, folder = _download_choices(data["model_type"], directory_id, subfolder)
         version_strs = data["version_strs"]
         base_models = data["base_models"]
         filenames = data["filenames"]
-
-        if subfolder == "" or subfolder not in subfolders:
-            subfolder = "/"
 
         for filename, base_model, version in zip(filenames, base_models, version_strs):
             state["filenames"][version] = filename
@@ -320,38 +349,22 @@ def download_section():
 
             state["files_count"][version] = files_count
 
-        if util.GRADIO_FALLBACK:
-            return [
-                state, data["model_name"], data["model_type"],
-                dl_subfolder_drop.update(
-                    choices=subfolders,
-                    value=subfolder
-                ),
-                dl_version_drop.update(
-                    choices=version_strs,
-                    value=version_strs[0]
-                ),
-                files_row.update(
-                    visible=True
-                )
-            ]
-
         return [
-            state, data["model_name"], data["model_type"],
-            gr.Dropdown(
-                choices=subfolders,
-                value=subfolder
-            ),
-            gr.Dropdown(
-                choices=version_strs,
-                value=version_strs[0]
-            ),
-            gr.Column(
-                visible=True
-            )
+            state, data["model_name"], data["model_info"]["type"], directory, folder,
+            gr.update(choices=version_strs, value=version_strs[0]), gr.update(visible=True),
         ]
 
+    def download_selected(state, directory_id, *args):
+        if not state.get("model_type") or not directory_id:
+            yield "Get model info and select a download directory first."
+            return
+        yield from model_action_civitai.dl_model_by_input(
+            state, state["model_type"], *args, directory_id=directory_id
+        )
+
     def update_dl_inputs(state, dl_version, dl_preview_index):
+        if not dl_version or dl_version not in state.get("filenames", {}):
+            return [gr.update()] * len(ver_outputs)
         filename = state["filenames"][dl_version]
 
         if not filename:
@@ -444,15 +457,7 @@ def download_section():
         ] + output_add
 
     def update_dl_files_visibility(dl_all):
-        files_chkboxes = []
-        for chkbox in ch_dl_model_types_visibility:
-            files_chkboxes.append(
-                chkbox.update(
-                    visible=not dl_all
-                )
-            )
-
-        return files_chkboxes
+        return [gr.update(visible=not dl_all) for _ in ch_dl_model_types_visibility]
 
     def update_dl_preview_url(state, dl_preview_index):
         preview_url = state["filtered_previews"][dl_preview_index]
@@ -501,7 +506,7 @@ def download_section():
                         elem_id="ch_dl_get_info"
                     )
 
-            gr.Markdown(value="**2. Pick Subfolder and Model Version**")
+            gr.Markdown(value="**2. Select model version and destination**")
 
             with gr.Row(elem_classes="ch_grid"):
                 dl_model_name_txtbox = gr.Textbox(
@@ -535,14 +540,6 @@ def download_section():
                     min_width=320,
                     multiselect=False
                 )
-                dl_subfolder_drop = gr.Dropdown(
-                    choices=[],
-                    label="Sub-folder",
-                    value="",
-                    min_width=320,
-                    allow_custom_value=True,
-                    multiselect=False
-                )
                 dl_duplicate_drop = gr.Dropdown(
                     choices=["Skip", "Overwrite", "Rename New"],
                     label="Duplicate File Behavior",
@@ -550,6 +547,8 @@ def download_section():
                     min_width=320,
                     multiselect=False
                 )
+
+            dl_directory, dl_subfolder_drop = _download_fields("ch_dl")
 
             with gr.Column(
                 visible=False,
@@ -600,7 +599,7 @@ def download_section():
                     elems["txtbx"] = gr.Textbox(
                         value="",
                         interactive=False,
-                        label="Unhandled Files (Files that we don't know what to do with but will still downloaded with \"Download All Files\")",
+                        label="Other files (Download All Files keeps their original names in this directory)",
                     )
 
                     ch_output_add.append(elems["txtbx"])
@@ -670,26 +669,24 @@ def download_section():
     # ====events====
     dl_model_info_btn.click(
         get_model_info_by_url,
-        inputs=[
-            dl_model_url_or_id_txtbox, dl_subfolder_drop
-        ],
+        inputs=[dl_model_url_or_id_txtbox, dl_directory, dl_subfolder_drop],
         outputs=[
             dl_state, dl_model_name_txtbox,
-            dl_model_type_txtbox, dl_subfolder_drop,
+            dl_model_type_txtbox, dl_directory, dl_subfolder_drop,
             dl_version_drop, files_row
         ]
     )
 
+    dl_directory.select(_change_download_directory, [dl_state, dl_directory], dl_subfolder_drop)
+
     dl_inputs = [
-            dl_state, dl_model_type_txtbox,
-            dl_subfolder_drop, dl_version_drop,
-            dl_filename_txtbox, dl_extension_txtbox,
-            dl_all_ckb,
-            dl_duplicate_drop, dl_preview_url
-        ] + ch_dl_model_types
+        dl_state, dl_directory, dl_subfolder_drop, dl_version_drop,
+        dl_filename_txtbox, dl_extension_txtbox, dl_all_ckb, dl_duplicate_drop,
+        dl_preview_url,
+    ] + ch_dl_model_types
 
     dl_civitai_model_by_id_btn.click(
-        model_action_civitai.dl_model_by_input,
+        download_selected,
         inputs=dl_inputs,
         outputs=dl_log_md
     )
@@ -736,19 +733,22 @@ def download_multiple_section():
         "all_versions": {
             "param": "AllVersions"
         },
-        "subdirectory": {
-            "param": "Subfolder"
-        }
+        "subdirectory": {"param": "Subfolder"},
+        "directory": {"param": "Directory"},
     }
 
-    def add_to_batch(url, subfolder, all_files, all_versions, urls):
+    def add_to_batch(url, directory_id, subfolder, all_files, all_versions, urls):
         url_with_params = f"{url}"
         if all_files:
             url_with_params += "::AllFiles"
         if all_versions:
             url_with_params += "::AllVersions"
-        if subfolder and subfolder not in ["", "/"]:
-            url_with_params += f"::Subfolder={str(subfolder)}"
+        if directory_id:
+            url_with_params += f"::Directory={directory_id}"
+        if subfolder and subfolder != "/":
+            if "::" in subfolder or "\n" in subfolder:
+                raise gr.Error("Invalid batch subfolder.")
+            url_with_params += "::Subfolder=" + subfolder.lstrip("/\\")
 
         if not urls or urls == "":
             appended_urls = url_with_params
@@ -772,41 +772,14 @@ def download_multiple_section():
         )
 
 
-    def detect_model_type(url, subfolder):
+    def detect_model_type(url, directory_id, subfolder):
         model_id = civitai.get_model_id_from_url(url)
         data = model_action_civitai.get_model_info_by_id(model_id)
-
         if not data:
-            print("Failed to get model info by url")
-            return None
-
-        state = {
-            "model_info": {},
-        }
-
-        state["model_info"] = data["model_info"]
-
-        subfolders = sorted(data["subfolders"])
-
-        # remove leading slashes and double-slashes from subfolders
-        subfolders = [directory.lstrip("\\").lstrip("/") for directory in subfolders]
-
-        if util.GRADIO_FALLBACK:
-            return [
-                dl_subfolder_drop.update(
-                    choices=subfolders,
-                    value=subfolder
-                )
-            ]
-
-        return gr.Dropdown(
-            choices=subfolders,
-            label="Sub-folder",
-            value=subfolder,
-            min_width=320,
-            multiselect=False
-        )
-
+            gr.Warning("Could not detect the model type. Check the Civitai URL.")
+            return {}, gr.update(choices=[], value=None), gr.update(choices=["/"], value="/")
+        model_type = data["model_type"]
+        return {"model_type": model_type}, *_download_choices(model_type, directory_id, subfolder)
 
     def append_model_version_info(dl, model_version):
         """
@@ -815,19 +788,17 @@ def download_multiple_section():
         """
         dl["version_str"] = f"{model_version['name']}_{model_version['id']}"
 
-        filetypes = []
+        filetypes = set()
         for file in model_version["files"]:
             if file["type"] == "Model":
-                filetypes.append("Model")
                 filename = file["name"]
                 filename_frags = filename.split(".")
                 dl["file_ext"] = filename_frags.pop()
                 dl["filename"] = ".".join(filename_frags)
 
-            if file["type"] in civitai.FILE_TYPES:
-                filetypes.append(file["type"])
+            filetypes.add(file["type"])
 
-        dl["filetypes"] = filetypes
+        dl["filetypes"] = [kind in filetypes for kind in civitai.FILE_TYPES]
 
         return dl
 
@@ -844,7 +815,7 @@ def download_multiple_section():
                 val = None
                 param = param.strip()
                 if "=" in param:
-                    param, val = param.split("=")
+                    param, val = param.split("=", 1)
 
                 param = param.lower()
                 if param == option["param"].lower():
@@ -885,14 +856,17 @@ def download_multiple_section():
             model_id, model_version_id = result
             model_info = civitai.get_model_info_by_id(model_id)
 
-            if not model_info:
+            if not model_info or not model_info.get("modelVersions"):
+                continue
+            if model_info.get("type") not in civitai.MODEL_TYPES:
                 continue
 
             dl = {
                 "model_name": model_info["name"],
                 "model_info": model_info,
                 "model_type": civitai.MODEL_TYPES[model_info["type"]],
-                "subfolder": f"/{options['subdirectory'] or ''}",
+                "directory_id": options["directory"] or None,
+                "subfolder": options["subdirectory"] or "/",
                 "version_str": None,
                 "filename": None,
                 "file_ext": None,
@@ -951,7 +925,8 @@ def download_multiple_section():
                     dl["dl_all"],
                     dl["duplicate"],
                     dl["preview"],
-                    *dl["filetypes"]
+                    *dl["filetypes"],
+                    directory_id=dl["directory_id"],
                 ):
                     yield f"{dl['model_name']} {i}/{count} {progress} \n {status_msg}"
 
@@ -977,10 +952,11 @@ def download_multiple_section():
             Currently supported parameters:
             * `AllFiles`: Downloads all model files, including unsupported files, from a model.
             * `AllVersions`: Downloads every version of a model.
-            * `Subfolder`: Downloads the model files to a specified subdirectory of the model type folder. A lora with `Subfolder=style` will download to `models/Lora/style`. This option will fail if the subfolder does not already exist.
-            e.g., `https://civitai.com/models/XXXXXX::AllFiles::AllModels` would download every file from every version of a model with ID `XXXXXX`.
-            Parameters are not case-senstive.
+            * **Directory** identifies the destination chosen in Add to Batch. Use Detect Model Type to see configured directories. Entries without this option use the default directory.
+            * **Subfolder** is relative to the selected directory. Append ::Subfolder=Anima to save under Anima.
+            Parameter names are case insensitive.
         """)
+    batch_state = gr.State({})
     with gr.Accordion("Add to Batch Form"):
         with gr.Row():
             gr.Markdown("### Add to Batch")
@@ -991,8 +967,8 @@ def download_multiple_section():
                     lines=1,
                     max_lines=1,
                     value="",
-                    placeholder="Model URL",
-                    elem_id="ch_dl_url"
+                    placeholder="Model URL or Model ID",
+                    elem_id="ch_batch_url"
                 )
             with gr.Column(elem_classes="justify-bottom"):
                 detect_model_type_btn = gr.Button(
@@ -1005,14 +981,7 @@ def download_multiple_section():
                 all_files = gr.Checkbox(label="All Files", value=False)
             with gr.Column():
                 all_versions = gr.Checkbox(label="All Versions", value=False)
-        with gr.Row():
-            dl_subfolder_drop = gr.Dropdown(
-                    choices=[],
-                    label="Subfolder",
-                    value=None,
-                    min_width=320,
-                    multiselect=False
-                )
+        dl_directory, dl_subfolder_drop = _download_fields("ch_batch")
         with gr.Row():
             add_to_batch_btn = gr.Button(value="Add to Batch", variant="primary")
     with gr.Row():
@@ -1034,16 +1003,15 @@ def download_multiple_section():
 
     detect_model_type_btn.click(
         detect_model_type,
-        inputs=[
-            dl_model_url_or_id_txtbox, dl_subfolder_drop
-        ],
-        outputs=dl_subfolder_drop
+        inputs=[dl_model_url_or_id_txtbox, dl_directory, dl_subfolder_drop],
+        outputs=[batch_state, dl_directory, dl_subfolder_drop],
     )
+    dl_directory.select(_change_download_directory, [batch_state, dl_directory], dl_subfolder_drop)
 
     add_to_batch_btn.click(
         add_to_batch,
         inputs=[
-            dl_model_url_or_id_txtbox, dl_subfolder_drop, all_files, all_versions, urls_txtbox
+            dl_model_url_or_id_txtbox, dl_directory, dl_subfolder_drop, all_files, all_versions, urls_txtbox
         ],
         outputs=urls_txtbox
     )

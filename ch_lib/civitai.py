@@ -331,7 +331,7 @@ def get_model_names_by_input(model_type, empty_info_only):
 
 
 # get id from url
-def get_model_id_from_url(url: str, include_model_ver=False) -> str:
+def get_model_id_from_url(url: str, include_model_ver=False) -> str | tuple[str, str | None] | None:
     """ return: model_id from civitai url """
     util.printD("Run get_model_id_from_url")
     model_id = None
@@ -342,8 +342,7 @@ def get_model_id_from_url(url: str, include_model_ver=False) -> str:
         return None
 
     if url.isnumeric():
-        # is already an model_id
-        return url
+        return (url, None) if include_model_ver else url
 
     model_m = re.search(r"/models/(\d+)", url)
     ver_m = re.search(r"modelVersionId=(\d+)", url)

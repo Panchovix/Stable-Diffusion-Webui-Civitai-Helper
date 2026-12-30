@@ -14,6 +14,7 @@ from . import util
 from . import model
 from . import civitai
 from . import downloader
+from . import download_paths
 from . import templates
 
 
@@ -514,11 +515,8 @@ def check_models_new_version_to_md(model_types:list) -> str:
 
 def get_model_info_by_id(model_id:str) -> dict:
     """
-    Retrieves model information necessary to populate HTML
-    with Model Name, Model Type, valid saving directories,
-    and available model versions.
-
-    return: tuple or None
+    Retrieve the model and versions. The UI enumerates subfolders only
+    for the selected directory.
     """
     util.printD(f"Getting model info for: {model_id}")
 
@@ -572,30 +570,12 @@ def get_model_info_by_id(model_id:str) -> dict:
         base_models.append(version.get("baseModel", None))
         previews[version_str]: list = version.get("images", [])
 
-    # get folder by model type
-    folder = model.folders[model_type]
-
-    # get subfolders
-    subfolders = ["/"] + util.get_subfolders(folder)
-
-    # msg = util.indented_msg(f"""
-    #     Got following info for downloading:
-    #     {model_name=}
-    #     {model_type=}
-    #     {version_strs=}
-    #     {base_models=}
-    #     {subfolders=}
-    #     {previews=}
-    # """)
-    # util.printD(msg)
-
     return {
         "model_info": model_info,
         "model_name": model_name,
         "model_type": model_type,
         "files": files,
         "filenames": filenames,
-        "subfolders": subfolders,
         "version_strs": version_strs,
         "base_models": base_models,
         "previews": previews
@@ -706,9 +686,11 @@ def parse_file_info(file_info, basename):
     if download_url is None:
         return None
 
-    filetype = file_info["type"]
+    filetype = file_info.get("type", "Model")
     filename = file_info["name"]
-    if basename and not filetype == "VAE":
+    # Keep unhandled companion weights under their own names. They may have
+    # the same extension as the main model when Download All Files is used.
+    if basename and filetype in ("Model", "Config"):
         filename = f"{basename}.{filename.split('.')[-1]}"
 
     return {
@@ -740,21 +722,39 @@ def download_files(filename, model_folder, ver_info, headers, filetypes, dl_all,
         output = f"This model version already exists at `{result}`"
         util.printD(output)
         yield (False, output)
+        return
 
-    for file_info in ver_info.get("files", {}):
-        if not dl_all:
-            if not file_info["type"] in filetypes:
-                continue
-
-        dl_info = parse_file_info(file_info, filename)
-
+    files = ver_info.get("files") or []
+    # Single and Batch both display the last Model entry as the rename target.
+    # Additional variants keep their own names when explicitly downloading all.
+    displayed = next((item for item in reversed(files) if item["type"] == "Model"), None)
+    for file_info in files:
+        variant = file_info["type"] == "Model" and file_info is not displayed
+        if not dl_all and (variant or file_info["type"] not in filetypes):
+            continue
+        dl_info = parse_file_info(file_info, None if variant else filename)
         if dl_info:
             downloads.append(dl_info)
 
-    if len(downloads) == 0:
+    if not downloads and not files:
         dl_info = parse_file_info(ver_info, filename)
         if dl_info:
             downloads.append(dl_info)
+
+    if not downloads or any(not download_paths.valid_filename(d["filename"]) for d in downloads):
+        yield (False, "Missing or invalid download filename.")
+        return
+
+    # A rename must not let an additional file overwrite the model in the
+    # same request, even when the user allows overwriting older downloads.
+    targets = set()
+    for item in downloads:
+        item["folder"] = model.folders["vae"] if item["type"] == "VAE" else model_folder
+        target = util.lexical_file_path(os.path.join(item["folder"], item["filename"]))
+        if target in targets:
+            yield (False, "Selected files have the same destination. Check the model name and selected files.")
+            return
+        targets.add(target)
 
     # download
     success = False
@@ -771,13 +771,9 @@ def download_files(filename, model_folder, ver_info, headers, filetypes, dl_all,
         if errors_count > 0:
             snippet = f"{errors_count}/{total} files failed"
 
-        dl_folder = model_folder
-        if dl_info["type"] == "VAE":
-            dl_folder = model.folders["vae"]
-
         # webui visible progress bar
         for result in downloader.dl_file(
-            url, filename=dl_info["filename"], folder=dl_folder, duplicate=duplicate,
+            url, filename=dl_info["filename"], folder=dl_info["folder"], duplicate=duplicate,
             headers=headers
         ):
             if not isinstance(result, str):
@@ -806,6 +802,9 @@ def download_files(filename, model_folder, ver_info, headers, filetypes, dl_all,
             yield (False, additional)
             return
 
+    if not filepath:
+        yield (False, additional or "No model file downloaded.")
+        return
     yield (True, filepath, additional)
 
 
@@ -852,7 +851,8 @@ def dl_model_by_input(
     dl_all:bool,
     duplicate:str,
     preview:str,
-    *args
+    *args,
+    directory_id=None,
 ) -> str:
     """ download model from civitai by input
         output to markdown log
@@ -862,90 +862,29 @@ def dl_model_by_input(
     max_size_preview = util.get_opts("ch_max_size_preview")
     nsfw_preview_threshold = util.get_opts("ch_nsfw_threshold")
 
-    if not (model_info and model_type and subfolder_str and version_str):
-        output = util.indented_msg(f"""
-            Missing Required Parameter in dl_model_by_input. Parameters given:
-            {model_type=}*
-            {subfolder_str=}*
-            {version_str=}*
-            {filename=}
-            {file_ext=}
-            {duplicate=}
-        """)
-
-        # Keep model info away from util.indented_msg
-        # which can screw with complex strings
-        output = f"{output}\n    {model_info=}*\n    * Required"
-        util.printD(output)
-        yield output
+    if not (model_info and model_type and version_str):
+        yield "Get model info and select a version first."
         return
 
-    # get model root folder
     if model_type not in model.folders:
         output = f"Unsupported model type: {model_type}"
         util.printD(output)
         yield output
         return
 
-    folder = ""
-    subfolder = ""
-    output = ""
-    version_info = None
-
-    filetypes = []
-    for filetype, will_dl in zip(civitai.FILE_TYPES, args):
-        if will_dl:
-            filetypes.append(filetype)
-
-    model_root_folder = model.folders[model_type]
-
-    if not os.path.exists(model_root_folder):
-        # Model directories may not exist by default
-        os.mkdir(model_root_folder)
-
-    # get subfolder
-    if subfolder_str in ["/", "\\"]:
-        subfolder = ""
-    elif subfolder_str[:1] in ["/", "\\"]:
-        subfolder = subfolder_str[1:]
-    else:
-        subfolder = subfolder_str
-
-    # get model folder for downloading
-    folder = os.path.join(model_root_folder, subfolder)
-    if not os.path.exists(folder):
-        try:
-            os.makedirs(folder)
-        except OSError:
-            output = f"Could not create directory: {subfolder}."
-            util.printD(output)
-
-            yield output
-            return
-
-    if not os.path.isdir(folder):
-        subfolders = []
-        for file in os.listdir(model_root_folder):
-            if os.path.isdir(os.path.join(model_root_folder, subfolder)):
-                subfolders.append(file)
-        if len(subfolders) == 0:
-            subfolders = ["No subfolders exist."]
-        subfolders = "\n\t".join(subfolders)
-
-        output = f"Model folder is not a dir: {subfolder}. Available subfolders: \n\t{subfolders}"
-        util.printD(output)
-
-        yield output
-        return
-
-    # get version info
     ver_info = get_ver_info_by_ver_str(version_str, model_info)
-    ver_info["model_id"] = model_info["id"]
     if not ver_info:
-        output = "Failed to get version info, check console log for detail"
-        util.printD(output)
-        yield output
+        yield "Failed to get version info. Refresh model info."
         return
+    ver_info = {**ver_info, "model_id": model_info["id"]}
+
+    try:
+        folder = download_paths.prepare(model_type, directory_id, subfolder_str or "/")
+    except (OSError, ValueError) as exc:
+        yield f"Cannot use the selected download directory. {exc}"
+        return
+
+    filetypes = [kind for kind, enabled in zip(civitai.FILE_TYPES, args) if enabled]
 
     headers = {
         "content-type": "application/json"

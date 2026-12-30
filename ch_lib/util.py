@@ -703,10 +703,6 @@ def get_subfolders(folder: str) -> list[str]:
         printD("folder can not be None")
         return []
 
-    if not os.path.isdir(folder):
-        printD("path is not a folder")
-        return []
-
     abs_folder = os.path.normpath(os.path.abspath(folder))
     subfolders: list[str] = []
     for _origin, dirs in scan_folders_safe(
@@ -714,7 +710,8 @@ def get_subfolders(folder: str) -> list[str]:
         scope="ch_subfolders",
         allowed_extensions=(),
         include_dirs=True,
-        follow_symlinks=True,
+        follow_symlinks=False,
+        stall_timeout=None if _get_catalog_scan_module() else 1.5,
         prune_others=False,
     ):
         for full_dir in dirs:
