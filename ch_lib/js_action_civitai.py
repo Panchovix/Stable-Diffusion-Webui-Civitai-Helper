@@ -173,8 +173,8 @@ def use_preview_image_prompt(msg):
         util.printD(f"Failed to get model info for {model_type} {search_term}")
         return [gr.update(), gr.update(), gr.update(), gr.update(), ""]
 
-    images = model_info.get("images", [])
-    if len(images) == 0:
+    images = model_info.get("images") or []
+    if not images:
         util.printD(f"No images from info file for {model_type} {search_term}")
         return [gr.update(), gr.update(), gr.update(), gr.update(), ""]
 
@@ -182,9 +182,11 @@ def use_preview_image_prompt(msg):
     preview_prompt = ""
     preview_neg_prompt = ""
     for img in images:
-        meta = img.get("meta", {})
-        preview_prompt = meta.get("prompt", "")
-        preview_neg_prompt = meta.get("negativePrompt", "")
+        meta = img.get("meta") if isinstance(img, dict) else None
+        if not isinstance(meta, dict):
+            continue
+        preview_prompt = meta.get("prompt") or ""
+        preview_neg_prompt = meta.get("negativePrompt") or ""
 
         # we only need 1 prompt
         if preview_prompt:

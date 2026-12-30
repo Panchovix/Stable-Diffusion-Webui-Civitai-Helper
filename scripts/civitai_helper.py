@@ -57,14 +57,12 @@ def update_proxy():
     util.PROXIES["https"] = None
 
 
-def on_ui_tabs():
-    # init
-    # init_py_msg = {
-    #     # relative extension path
-    #     "EXTENSION_PATH": util.get_relative_path(EXTENSION_PATH, ROOT_PATH),
-    # }
-    # init_py_msg_str = json.dumps(init_py_msg)
+# Gradio 6 mounts inactive tabs lazily. The generation cards need these
+# controls even if the user never opens (or hides) the Helper tab.
+_ROOT_BRIDGE = sections.BRIDGE_VISIBILITY == "hidden" and hasattr(script_callbacks, "on_after_component")
 
+
+def create_card_bridge():
     # get prompt textarea
     # check modules/ui.py, search for txt2img_paste_fields
     # Negative prompt is the second element
@@ -76,12 +74,113 @@ def on_ui_tabs():
     # Used by some elements to pass messages to python
     js_msg_txtbox = gr.Textbox(
         label="Request Msg From Js",
-        visible=False,
+        visible=sections.BRIDGE_VISIBILITY,
         lines=1,
         value="",
         elem_id="ch_js_msg_txtbox"
     )
 
+    py_msg_txtbox = gr.Textbox(
+        label="Response Msg From Python",
+        visible=sections.BRIDGE_VISIBILITY,
+        lines=1,
+        value="",
+        elem_id="ch_py_msg_txtbox"
+    )
+    py_prompt_txtbox = gr.Textbox(
+        label="Prompt Update From Python",
+        visible=sections.BRIDGE_VISIBILITY,
+        lines=1,
+        value="",
+        elem_id="ch_py_prompt_txtbox"
+    )
+
+    js_open_url_btn = gr.Button(
+        value="Open Model Url",
+        visible=sections.BRIDGE_VISIBILITY,
+        elem_id="ch_js_open_url_btn"
+    )
+    js_add_trigger_words_btn = gr.Button(
+        value="Add Trigger Words",
+        visible=sections.BRIDGE_VISIBILITY,
+        elem_id="ch_js_add_trigger_words_btn"
+    )
+    js_use_preview_prompt_btn = gr.Button(
+        value="Use Prompt from Preview Image",
+        visible=sections.BRIDGE_VISIBILITY,
+        elem_id="ch_js_use_preview_prompt_btn"
+    )
+    js_rename_card_btn = gr.Button(
+        value="Rename Card",
+        visible=sections.BRIDGE_VISIBILITY,
+        elem_id="ch_js_rename_card_btn"
+    )
+    js_remove_card_btn = gr.Button(
+        value="Remove Card",
+        visible=sections.BRIDGE_VISIBILITY,
+        elem_id="ch_js_remove_card_btn"
+    )
+
+    # ====events====
+    # Gradio 4+ otherwise drops a second click while the first is pending.
+    card_events = {} if gr.__version__.startswith("3.") else {"trigger_mode": "multiple"}
+    js_open_url_btn.click(
+        js_action_civitai.open_model_url,
+        inputs=[js_msg_txtbox],
+        outputs=py_msg_txtbox,
+        **card_events,
+    )
+    js_add_trigger_words_btn.click(
+        js_action_civitai.add_trigger_words,
+        inputs=[js_msg_txtbox],
+        outputs=[
+            txt2img_prompt, img2img_prompt, py_prompt_txtbox
+        ]
+    ).then(
+        fn=None,
+        _js="(payload) => { if (window.ch_apply_prompt_payload) window.ch_apply_prompt_payload(payload); }",
+        inputs=[py_prompt_txtbox],
+        outputs=[]
+    )
+    js_use_preview_prompt_btn.click(
+        js_action_civitai.use_preview_image_prompt,
+        inputs=[js_msg_txtbox],
+        outputs=[
+            txt2img_prompt, txt2img_neg_prompt,
+            img2img_prompt, img2img_neg_prompt,
+            py_prompt_txtbox
+        ]
+    ).then(
+        fn=None,
+        _js="(payload) => { if (window.ch_apply_prompt_payload) window.ch_apply_prompt_payload(payload); }",
+        inputs=[py_prompt_txtbox],
+        outputs=[]
+    )
+    js_rename_card_btn.click(
+        js_action_civitai.rename_model_by_path,
+        inputs=[js_msg_txtbox],
+        outputs=py_msg_txtbox,
+        **card_events,
+    )
+    js_remove_card_btn.click(
+        js_action_civitai.remove_model_by_path,
+        inputs=[js_msg_txtbox],
+        outputs=py_msg_txtbox,
+        **card_events,
+    )
+
+
+def mount_card_bridge(component, **kwargs):
+    # The WebUI footer is created in the root Blocks after the generation tabs.
+    if getattr(component, "elem_id", None) != "footer" or getattr(component, "_ch_has_card_bridge", False):
+        return
+    # Some hosts notify both Component and BlockContext for the same HTML.
+    # Scope the guard to this UI build so Reload UI can create new controls.
+    component._ch_has_card_bridge = True
+    create_card_bridge()
+
+
+def on_ui_tabs():
     # ====UI====
     with gr.Blocks(
         analytics_enabled=False
@@ -107,101 +206,13 @@ def on_ui_tabs():
             sections.scan_for_duplicates_section()
 
         with gr.Group(elem_classes="ch_box"):
-            sections.check_new_versions_section(js_msg_txtbox)
+            sections.check_new_versions_section()
 
         # ====Footer====
         gr.HTML(f"<center>{util.SHORT_NAME} version: {util.VERSION}</center>")
 
-        # ====hidden component for js, not in any tab====
-        js_msg_txtbox.render()
-        py_msg_txtbox = gr.Textbox(
-            label="Response Msg From Python",
-            visible=False,
-            lines=1,
-            value="",
-            elem_id="ch_py_msg_txtbox"
-        )
-        py_prompt_txtbox = gr.Textbox(
-            label="Prompt Update From Python",
-            visible=False,
-            lines=1,
-            value="",
-            elem_id="ch_py_prompt_txtbox"
-        )
-
-        js_open_url_btn = gr.Button(
-            value="Open Model Url",
-            visible=False,
-            elem_id="ch_js_open_url_btn"
-        )
-        js_add_trigger_words_btn = gr.Button(
-            value="Add Trigger Words",
-            visible=False,
-            elem_id="ch_js_add_trigger_words_btn"
-        )
-        js_use_preview_prompt_btn = gr.Button(
-            value="Use Prompt from Preview Image",
-            visible=False,
-            elem_id="ch_js_use_preview_prompt_btn"
-        )
-        js_rename_card_btn = gr.Button(
-            value="Rename Card",
-            visible=False,
-            elem_id="ch_js_rename_card_btn"
-        )
-        js_remove_card_btn = gr.Button(
-            value="Remove Card",
-            visible=False,
-            elem_id="ch_js_remove_card_btn"
-        )
-
-        # ====events====
-        # Gradio 4+ otherwise drops a second click while the first is pending.
-        card_events = {} if gr.__version__.startswith("3.") else {"trigger_mode": "multiple"}
-        js_open_url_btn.click(
-            js_action_civitai.open_model_url,
-            inputs=[js_msg_txtbox],
-            outputs=py_msg_txtbox,
-            **card_events,
-        )
-        js_add_trigger_words_btn.click(
-            js_action_civitai.add_trigger_words,
-            inputs=[js_msg_txtbox],
-            outputs=[
-                txt2img_prompt, img2img_prompt, py_prompt_txtbox
-            ]
-        ).then(
-            fn=None,
-            _js="(payload) => { if (window.ch_apply_prompt_payload) window.ch_apply_prompt_payload(payload); }",
-            inputs=[py_prompt_txtbox],
-            outputs=[]
-        )
-        js_use_preview_prompt_btn.click(
-            js_action_civitai.use_preview_image_prompt,
-            inputs=[js_msg_txtbox],
-            outputs=[
-                txt2img_prompt, txt2img_neg_prompt,
-                img2img_prompt, img2img_neg_prompt,
-                py_prompt_txtbox
-            ]
-        ).then(
-            fn=None,
-            _js="(payload) => { if (window.ch_apply_prompt_payload) window.ch_apply_prompt_payload(payload); }",
-            inputs=[py_prompt_txtbox],
-            outputs=[]
-        )
-        js_rename_card_btn.click(
-            js_action_civitai.rename_model_by_path,
-            inputs=[js_msg_txtbox],
-            outputs=py_msg_txtbox,
-            **card_events,
-        )
-        js_remove_card_btn.click(
-            js_action_civitai.remove_model_by_path,
-            inputs=[js_msg_txtbox],
-            outputs=py_msg_txtbox,
-            **card_events,
-        )
+        if not _ROOT_BRIDGE:
+            create_card_bridge()
 
     if util.get_opts("ch_civitai_browser"):
         civitai_helper_browser = browser.civitai_search()
@@ -392,3 +403,5 @@ util.GRADIO_FALLBACK = not util.newer_version(gr.__version__, "3.42.0")
 
 script_callbacks.on_ui_settings(on_ui_settings)
 script_callbacks.on_ui_tabs(on_ui_tabs)
+if _ROOT_BRIDGE:
+    script_callbacks.on_after_component(mount_card_bridge)

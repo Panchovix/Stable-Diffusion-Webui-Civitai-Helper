@@ -607,14 +607,13 @@ class TestAuditC1IdentityAndResolution(CivitaiHelperBaseTest):
         model_dirs.invalidate_probe_cache(clear_scan_state=True)
 
         source = (EXT_ROOT / "javascript" / "civitai_helper.js").read_text(encoding="utf-8")
-        js_slice = source[source.index("let search_term_nodes ="):source.index("search_term = search_term.replaceAll")]
+        js_slice = source[source.index("function cardSearchTerm("):source.index("const cardSelector =")]
         js_runner = (
             "(function(){"
             "const all=JSON.parse(process.argv[1]);"
             "const card={querySelectorAll:()=>all.map(t=>({textContent:t,classList:{contains:()=>true}}))};"
-            "let search_term='';"
             + js_slice
-            + "process.stdout.write(search_term);"
+            + "process.stdout.write(cardSearchTerm(card));"
             "})()"
         )
 
@@ -628,6 +627,8 @@ class TestAuditC1IdentityAndResolution(CivitaiHelperBaseTest):
             [rel_b, "Anima"],
             ["Anima", rel_b, dig_b],
             ["Anima", rel_b],
+            [rel_b, "Krea2"],
+            [rel_b, dig_b, "Krea2"],
         ]
         for terms in cases:
             out = subprocess.run(
@@ -2366,7 +2367,7 @@ const app = {
 const ctx = {
   window: { open(u) { opened.push(u); } },
   onElementMounted(selector, fn) {
-    if (selector === "#ch_py_msg_txtbox textarea") mounted = fn;
+    if (selector.includes("#ch_py_msg_txtbox textarea") && selector.includes("#ch_py_msg_txtbox input")) mounted = fn;
   },
   stopEvent() {},
   gradioApp: () => app,

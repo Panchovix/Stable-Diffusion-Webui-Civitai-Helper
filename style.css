@@ -355,3 +355,28 @@ blockquote ol {
     }
 }
 /* End of Civitai Helper Browser */
+
+/* Show only this extension's controls when hovering anywhere on a card. */
+.extra-network-pane .card:is(:hover, :focus-within) .actions .additional:has(> .ch-card-actions) {
+    display: block;
+}
+
+.extra-network-pane .card .actions .ch-card-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.15rem;
+    padding: 0;
+    margin: 0 0 0.25rem;
+}
+
+.extra-network-pane .card .ch-card-actions .card-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.15rem;
+    width: 1.75em;
+    height: 1.75em;
+    padding: 0;
+    margin: 0;
+    text-decoration: none;
+}

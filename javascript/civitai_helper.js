@@ -10,30 +10,11 @@ const icons = {
     remove_model: '❌',
 };
 
-let replace_preview_text;
-
 function stopEvent(e) {
     // stop parent event
     e.stopPropagation();
     e.preventDefault();
 }
-
-function ch_gradio_version() {
-    let foot = gradioApp().getElementById("footer");
-    if (!foot) {
-        return null;
-    }
-
-    let versions = foot.querySelector(".versions");
-    if (!versions) {
-        return null;
-    }
-
-    let version = versions.textContent.match(/gradio: +([\d.]+)/i)[1];
-
-    return version || "unknown";
-}
-
 
 /*
  * Functions for scan for duplicates elements.
@@ -64,18 +45,26 @@ window.hide_ch_path = function(_) {
 // send msg to python side by filling a hidden text box
 // then will click a button to trigger an action
 // msg is an object, not a string, will be stringify in this function
-function send_ch_py_msg(msg) {
+function send_ch_py_msg(msg, id = "ch_js_msg_txtbox") {
     console.log("run send_ch_py_msg");
-    const js_msg_txtbox = gradioApp().querySelector("#ch_js_msg_txtbox textarea");
+    const js_msg_txtbox = gradioApp().querySelector(`#${id} textarea, #${id} input`);
     if (!msg || !js_msg_txtbox) {
         return null;
     }
     if (!msg.request_id) {
         msg.request_id = create_ch_request_id();
     }
-    js_msg_txtbox.value = JSON.stringify(msg);
-    js_msg_txtbox.dispatchEvent(new Event("input"));
+    set_ch_input_value(js_msg_txtbox, JSON.stringify(msg));
     return msg.request_id;
+}
+
+function set_ch_input_value(element, value) {
+    element.value = value;
+    if (typeof updateInput === "function") {
+        updateInput(element);
+    } else {
+        element.dispatchEvent(new Event("input", {bubbles: true}));
+    }
 }
 
 let ch_request_serial = 0;
@@ -139,7 +128,7 @@ function capture_ch_reply(raw) {
     }
 }
 
-const ch_reply_selector = "#ch_py_msg_txtbox textarea";
+const ch_reply_selector = "#ch_py_msg_txtbox textarea, #ch_py_msg_txtbox input";
 function observe_ch_reply_box(box = gradioApp().querySelector(ch_reply_selector)) {
     if (!box || ch_observed_boxes.has(box)) {
         return box;
@@ -196,8 +185,7 @@ const get_new_ch_py_msg = (max_count, msg, button) => new Promise((resolve) => {
         const box = observe_ch_reply_box();
         if (box?.value) {
             capture_ch_reply(box.value);
-            box.value = "";
-            box.dispatchEvent(new Event("input"));
+            set_ch_input_value(box, "");
         }
         if (pending.reply || ++count > max_count) {
             clearInterval(interval);
@@ -224,11 +212,6 @@ function getActiveTabType() {
             return "audio";
     }
     return null;
-}
-
-
-function getExtraTabs(prefix) {
-    return gradioApp().getElementById(prefix + "_extra_tabs");
 }
 
 
@@ -274,12 +257,7 @@ window.ch_apply_prompt_payload = function(payload) {
         if (!el) {
             return;
         }
-        el.value = value;
-        if (typeof updateInput === "function") {
-            updateInput(el);
-        } else {
-            el.dispatchEvent(new Event("input", {bubbles: true}));
-        }
+        set_ch_input_value(el, value);
     };
     applyField(`#${data.tab}_prompt textarea`, data.prompt);
     applyField(`#${data.tab}_neg_prompt textarea`, data.neg_prompt);
@@ -377,11 +355,9 @@ window.add_trigger_words = function(e, model_type, search_term, model_path = "")
         msg.model_path = model_path;
     }
 
-    // fill to msg box
-    send_ch_py_msg(msg);
-
-    //click hidden button
-    js_add_trigger_words_btn.click();
+    if (send_ch_py_msg(msg)) {
+        js_add_trigger_words_btn.click();
+    }
 
     console.log("end add_trigger_words");
 };
@@ -419,11 +395,9 @@ window.use_preview_prompt = function(e, model_type, search_term, model_path = ""
         msg.model_path = model_path;
     }
 
-    // fill to msg box
-    send_ch_py_msg(msg);
-
-    //click hidden button
-    js_use_preview_prompt_btn.click();
+    if (send_ch_py_msg(msg)) {
+        js_use_preview_prompt_btn.click();
+    }
 
     console.log("end use_preview_prompt");
 };
@@ -525,6 +499,8 @@ window.remove_card = async function(e, model_type, search_term, model_path = "",
     if (reply_status === "Done") {
         status = true;
         refresh_cards_list(model_type);
+    } else if (reply_status.startsWith("Cancelled") && typeof window.alert === "function") {
+        window.alert(reply_status);
     }
 
     console.log("end remove_card");
@@ -585,6 +561,8 @@ window.rename_card = async function(e, model_type, search_term, model_name, mode
     const reply_status = extract_ch_py_status(new_py_msg, request_id, "rename_card");
     if (reply_status === "Done") {
         refresh_cards_list(model_type);
+    } else if (reply_status.startsWith("Cancelled") && typeof window.alert === "function") {
+        window.alert(reply_status);
     }
 
     console.log("end rename_card");
@@ -600,12 +578,11 @@ window.replace_preview = function(e, page, type, name) {
 
     // the editor window takes quite some time to populate
     waitForEditor(page, type, name).then(editor => {
-        // Gather the buttons we need to both replace the preview and close the editor
-        let cancel_button = editor.querySelector('.edit-user-metadata-buttons button:first-of-type');
-        let replace_preview_button = editor.querySelector('.edit-user-metadata-buttons button:nth-of-type(2)');
-
-        replace_preview_button.click();
-        cancel_button.click();
+        const buttons = editor?.querySelectorAll(".edit-user-metadata-buttons button");
+        if (buttons?.length >= 2) {
+            buttons[1].click();
+            buttons[0].click();
+        }
     });
 };
 
@@ -638,11 +615,9 @@ window.ch_dl_model_new_version = function(e, model_path, version_id, download_ur
         model_type: model_type
     };
 
-    // fill to msg box
-    send_ch_py_msg(msg);
-
-    //click hidden button
-    js_dl_model_new_version_btn.click();
+    if (send_ch_py_msg(msg, "ch_js_version_msg_txtbox")) {
+        js_dl_model_new_version_btn.click();
+    }
 
     console.log("end dl_model_new_version");
 };
@@ -708,7 +683,7 @@ function refresh_cards_list(model_type) {
         let refresh_btn = gradioApp().getElementById(refresh_btn_id);
         if (!refresh_btn) {
             // webui 1.8
-            refresh_btn_id = `${active_tab}_${model_type}_extra_refresh`;
+            refresh_btn_id = `${active_tab}_${getLongModelTypeFromShort(model_type)}_extra_refresh`;
             refresh_btn = gradioApp().getElementById(refresh_btn_id);
         }
         if (refresh_btn) {
@@ -718,125 +693,28 @@ function refresh_cards_list(model_type) {
     }
 }
 
-function processCards(tab, extra_tab_els) {
-    const prefix_length = tab.length + 1;
-    for (const el of extra_tab_els) {
-        const model_type = el.id.slice(prefix_length, -6);
-        const cards = el.querySelectorAll('.card');
-        for (const card of cards) {
-            processSingleCard(tab, getShortModelTypeFromFull(model_type), card);
-        }
-    }
-}
-
-
-function getModelCardsEl(prefix, model_type) {
-    const id = prefix + "_" + model_type + "_cards";
-    return gradioApp().getElementById(id);
-}
-
-
-function waitForExtraTabs(tab, extra_tabs) {
-    function findTabs() {
-        const tab_elements = [];
-        for (const extra_tab of extra_tabs) {
-            const extra_tab_el = getModelCardsEl(tab, extra_tab);
-
-            if (extra_tab_el == null) {
-
-                // XXX lycoris models do not have their own tab in sdwebui 1.5
-                // most of the time. In the case that there is a LyCoris tab,
-                // it would have been added at the same time as the others,
-                // making it almost impossible to be null by the time we're at
-                // this point in the code if the other tabs are loaded.
-                if (extra_tab == 'lycoris') { continue; }
-
-                return null;
-            }
-
-            tab_elements.push(extra_tab_el);
-        }
-        return tab_elements;
-    }
-
-    const tab_elements = findTabs(tab, extra_tabs);
-    if (tab_elements) {
-        processCards(tab, tab_elements);
-    }
-
-    const observer = new MutationObserver(records => {
-        let tab_elements;
-        for (const record of records) {
-            if (record.type != "childList") {
-                continue;
-            }
-
-            tab_elements = findTabs(tab, extra_tabs);
-            if (!tab_elements) {
-                return;
-            }
-
-            processCards(tab, tab_elements);
-            return;
-        }
-    });
-
-    const extra_networks = getExtraTabs(tab);
-    if (!extra_networks) {
-        return;
-    }
-
-    const options = {
-        subtree: true,
-        childList: true,
-    };
-
-    observer.observe(extra_networks, options);
-}
-
-
 function waitForEditor(page, type, name) {
-    const id = page + '_' + type + '_edit_user_metadata';
+    const id = `${page}_${type}_edit_user_metadata`;
+    const app = gradioApp();
+    const popup = app.querySelector(".global-popup");
+    if (popup?.querySelector("#" + id)) popup.style.display = "none";
 
     return new Promise(resolve => {
-        let name_field;
-        const gradio = gradioApp();
-
-        const editor = gradio.getElementById(id);
-        const popup = gradio.querySelector(".global-popup");
-
-        if (popup != null) {
-            // hide the editor window so it doesn't get in the user's
-            // way while we wait for the replace preview functionality
-            // to become available.
-            popup.style.display = "none";
+        const observer = new MutationObserver(checkEditor);
+        const timeout = setTimeout(() => finish(null), 10000);
+        function finish(editor) {
+            observer.disconnect();
+            clearTimeout(timeout);
+            resolve(editor);
         }
-
-        // not only do we need to wait for the editor,
-        // but also for it to populate with the model metadata.
-        if (editor != null) {
-            name_field = editor.querySelector('.extra-network-name');
-            if (name_field.textContent.trim() == name) {
-                return resolve(editor);
+        function checkEditor() {
+            const editor = popup?.querySelector("#" + id) || app.getElementById(id);
+            if (editor?.querySelector(".extra-network-name")?.textContent.trim() === name) {
+                finish(editor);
             }
         }
-
-        const observer = new MutationObserver(() => {
-            const editor = gradioApp().getElementById(id);
-            let name_field;
-            if (editor != null) {
-                name_field = editor.querySelector('.extra-network-name');
-                if (name_field.textContent.trim() == name) {
-                    resolve(editor);
-                    observer.disconnect();
-                }
-            }
-        });
-
-        observer.observe(document.body, {
-            subtree: true,
-            childList: true,
-        });
+        observer.observe(popup || app, {subtree: true, childList: true, characterData: true});
+        checkEditor();
     });
 }
 
@@ -871,116 +749,51 @@ function getLongModelTypeFromShort(model_type_short) {
 }
 
 
-let createUI = function() {
-    const ul_node = document.createElement('ul');
-
-    const template = document.createElement("a");
-    template.href = "#";
-
-    // default mode
-    const ch_buttons = {
-        replace_preview_button: {
-            title: "Replace model preview with currently selected generated image",
-            icon: icons.replace_preview,
-            className: "replacepreview",
-            func: "replace_preview"
-        },
-        open_url_button: {
-            title: "Open this model's civitai url",
-            icon: icons.open_url,
-            className: "openurl",
-            func: "open_model_url"
-        },
-        add_trigger_words_button: {
-            title: "Add trigger words to prompt",
-            icon: icons.add_trigger_words,
-            className: "addtriggerwords",
-            func: "add_trigger_words"
-        },
-        add_preview_prompt_button: {
-            title: "Use prompt from preview image",
-            icon: icons.use_preview_prompt,
-            className: "usepreviewprompt",
-            func: "use_preview_prompt"
-        },
-        rename_model_button: {
-            title: "Rename this model and related files",
-            icon: icons.rename_model,
-            className: "renamecard",
-            func: "rename_card"
-        },
-        remove_model_button: {
-            title: "Remove this model and related files",
-            icon: icons.remove_model,
-            className: "removecard",
-            func: "remove_card"
-        }
-    };
-
-    let children = {};
-    for (const key in ch_buttons) {
-        if (opts.ch_hide_buttons.includes(key)) {
-            continue;
-        }
-
-        let button = ch_buttons[key];
-        let el = template.cloneNode();
-        el.title = button.title;
-        el.textContent = button.icon;
-        el.classList.add("card-button", button.className);
-
-        children[key] = button;
-        ul_node.appendChild(el);
+const ch_buttons = {
+    replace_preview_button: {
+        title: "Replace model preview with currently selected generated image",
+        icon: icons.replace_preview,
+        className: "replacepreview",
+        func: "replace_preview"
+    },
+    open_url_button: {
+        title: "Open this model's civitai url",
+        icon: icons.open_url,
+        className: "openurl",
+        func: "open_model_url"
+    },
+    add_trigger_words_button: {
+        title: "Add trigger words to prompt",
+        icon: icons.add_trigger_words,
+        className: "addtriggerwords",
+        func: "add_trigger_words"
+    },
+    add_preview_prompt_button: {
+        title: "Use prompt from preview image",
+        icon: icons.use_preview_prompt,
+        className: "usepreviewprompt",
+        func: "use_preview_prompt"
+    },
+    rename_model_button: {
+        title: "Rename this model and related files",
+        icon: icons.rename_model,
+        className: "renamecard",
+        func: "rename_card"
+    },
+    remove_model_button: {
+        title: "Remove this model and related files",
+        icon: icons.remove_model,
+        className: "removecard",
+        func: "remove_card"
     }
-
-    createUI = function() {
-        const buttons_el = ul_node.cloneNode(true);
-        const nodes = {
-            parent: buttons_el,
-            children: children
-        };
-
-        for (const key in children) {
-            const child = children[key];
-            child.el = buttons_el.querySelector(`.${child.className}`);
-        }
-
-        return nodes;
-    };
-
-    return createUI();
 };
 
-function processSingleCard(active_tab_type, active_extra_tab_type, card) {
-    let additional_node = null;
-    let ul_node = null;
-    let model_name = "";
-    let search_term = "";
-    let nodes;
-    let model_type;
 
-    //additional node
-    additional_node = card.querySelector(".actions .additional");
-
-    if (additional_node.querySelector("ul") != null) {
-        // buttons have already been added to this card.
-        return;
-    }
-
-    additional_node.style.display = opts.ch_always_display ? "block" : null;
-
-    model_type = active_extra_tab_type;
-
-    nodes = createUI();
-    ul_node = nodes.parent;
-
-    // search_term node
-    // Preserve root folder prefix from search_terms_from_path and keep only path + optional hex hash,
-    // ignoring family/tag nodes (such as Anima) regardless of ordering.
-    let search_term_nodes = card.querySelectorAll(".actions .additional .search_term, .actions .additional .search_terms");
+// Keep the relative path and optional hash. A separate family tag is not part of either.
+function cardSearchTerm(card) {
+    const search_term_nodes = card.querySelectorAll(".actions .additional .search_term, .actions .additional .search_terms");
     if (!search_term_nodes || !search_term_nodes.length) {
-        console.log("can not find search_term node for card");
-        return;
+        return "";
     }
 
     const hexHashRe = /^[0-9a-fA-F]{8,64}$/;
@@ -1009,179 +822,105 @@ function processSingleCard(active_tab_type, active_extra_tab_type, card) {
         path_term = raw_terms.find(t => !hexHashRe.test(t)) || raw_terms[0];
     }
     if (path_term) {
-        search_term = hash_term ? `${path_term} ${hash_term}` : path_term;
+        return hash_term ? `${path_term} ${hash_term}` : path_term;
     }
+    return "";
+}
 
-    search_term = search_term.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
+const cardSelector = ".extra-network-cards .card";
+let hiddenButtons = new Set();
+let buttonTemplate;
 
-    if (!search_term) {
-        console.log("search_term is empty for cards in " + active_tab_type + "_" + active_extra_tab_type + "_cards");
-        return;
-    }
-
-    let card_path = "";
-    if (typeof card.querySelector === "function") {
-        const copy_btn = card.querySelector(".copy-path-button");
-        if (copy_btn && typeof copy_btn.getAttribute === "function") {
-            card_path = (copy_btn.getAttribute("data-clipboard-text") || "").trim();
+function getButtonTemplate() {
+    if (!buttonTemplate) {
+        buttonTemplate = document.createElement("ul");
+        buttonTemplate.className = "ch-card-actions";
+        for (const [key, button] of Object.entries(ch_buttons)) {
+            if (hiddenButtons.has(key)) continue;
+            const el = document.createElement("a");
+            el.href = "#";
+            el.title = button.title;
+            el.textContent = button.icon;
+            el.classList.add("card-button", button.className);
+            el.dataset.action = button.func;
+            buttonTemplate.appendChild(el);
         }
     }
-    const escaped_card_path = card_path.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
+    return buttonTemplate;
+}
 
-    let page = active_tab_type;
-    let type = getLongModelTypeFromShort(model_type);
-    let name = (card.dataset.name || "").replaceAll("\\", "\\\\").replaceAll("'", "\\'");
-
-    const children = nodes.children;
-    for (const key in children) {
-        const child = children[key];
-        if (child.func == "replace_preview") {
-            child.el.setAttribute("onclick", `${child.func}(event, '${page}', '${type}', '${name}')`);
-            continue;
+function installCardActions(card, rebuild = false) {
+    const group = card.closest(".extra-network-cards");
+    const match = group?.id.match(/^(txt2img|img2img|video|audio)_(.+)_cards(?:_html)?$/);
+    if (!match) return;
+    const [, tab, page] = match;
+    const type = getShortModelTypeFromFull(page);
+    const host = card.querySelector(".actions .additional");
+    if (!type || !host) return;
+    const previous = host.querySelector(".ch-card-actions");
+    host.style.display = opts.ch_always_display ? "block" : "";
+    if (previous && !rebuild) return;
+    previous?.remove();
+    const template = getButtonTemplate();
+    if (!template.childElementCount) return;
+    const tools = template.cloneNode(true);
+    tools.addEventListener("click", event => {
+        const action = event.target.closest("a")?.dataset.action;
+        if (!action) return;
+        stopEvent(event);
+        const name = card.dataset.name || "";
+        if (action === "replace_preview") {
+            window.replace_preview(event, tab, page, name);
+            return;
         }
-        if (child.func == "rename_card") {
-            child.el.setAttribute("onclick", `${child.func}(event, '${model_type}', '${search_term}', '${name}', '${escaped_card_path}')`);
-            continue;
+        const term = cardSearchTerm(card);
+        if (!term) return;
+        const path = card.querySelector(".copy-path-button")?.getAttribute("data-clipboard-text")?.trim() || "";
+        if (action === "rename_card") {
+            window.rename_card(event, type, term, name, path);
+        } else {
+            const button = Object.values(ch_buttons).find(item => item.func === action);
+            if (button) window[button.func](event, type, term, path);
         }
-        child.el.setAttribute("onclick", `${child.func}(event, '${model_type}', '${search_term}', '${escaped_card_path}')`);
-    }
-
-    additional_node.appendChild(ul_node);
+    });
+    host.appendChild(tools);
 }
 
 onUiLoaded(() => {
-    //get gradio version
-    const gradio_ver = ch_gradio_version();
-    console.log(`Running Stable-Diffusion-Webui-Civitai-Helper on Gradio Version: ${gradio_ver}`);
-
-    // console.log(window.opts);
-    // createUI = createUI();
-
-    // get all extra network tabs
-    const tab_prefix_list = ["txt2img", "img2img", "video", "audio"];
-    const model_type_list = ["textual_inversion", "hypernetworks", "checkpoints", "lora", "lycoris"];
-
-    // update extra network tab pages' cards
-    // * replace "replace preview" text button into the icon from `icons.replace_preview`.
-    // * add 3 button to each card:
-    //  - open model url:               `icons.open_url`
-    //  - add trigger words:            `icons.add_trigger_words`
-    //  - use preview image's prompt    `icons.use_preview_prompt`
-    //
-    // notice: javascript can not get response from python side
-    // so, these buttons just sent request to python
-    // then, python side gonna open url and update prompt text box, without telling js side.
-    function update_card_for_civitai() {
-        replace_preview_text = getTranslation("replace preview");
-
-        if (!replace_preview_text) {
-            replace_preview_text = "replace preview";
+    const app = gradioApp();
+    let previousHidden;
+    let previousDisplay;
+    function applyCardSettings() {
+        const hidden = JSON.stringify(opts.ch_hide_buttons || []);
+        const display = Boolean(opts.ch_always_display);
+        if (hidden === previousHidden && display === previousDisplay) return;
+        const rebuild = hidden !== previousHidden;
+        if (rebuild) {
+            hiddenButtons = new Set(opts.ch_hide_buttons || []);
+            buttonTemplate = null;
         }
-
-        let extra_network_node = null;
-        let model_type = "";
-        let cards = null;
-
-        //get current tab
-        let active_tab_type = getActiveTabType();
-        if (!active_tab_type) {active_tab_type = "txt2img";}
-
-        for (const tab_prefix of tab_prefix_list) {
-            if (tab_prefix != active_tab_type) {
-                continue;
-            }
-
-            //get active extratab
-            const currentTabContent = get_uiCurrentTabContent();
-            if (!currentTabContent) {
-                continue;
-            }
-            const re = new RegExp(`${tab_prefix}_(.+)_cards_html$`);
-            const active_el = Array.from(currentTabContent.querySelectorAll('.extra-network-cards'))
-                .find(el => {
-                    const panel = el.closest('.tabitem, [role="tabpanel"]');
-                    if (!panel) return false;
-                    return panel.style.display === 'block' || (panel.style.display !== 'none' && getComputedStyle(panel).display !== 'none' && el.offsetParent !== null);
-                });
-            const active_match = active_el?.id?.match(re);
-            if (!active_match) {
-                continue;
-            }
-            const active_extra_tab = active_match[1];
-
-            const active_extra_tab_type = getShortModelTypeFromFull(active_extra_tab);
-
-            for (const js_model_type of model_type_list) {
-                //get model_type for python side
-                model_type = getShortModelTypeFromFull(js_model_type);
-
-                if (!model_type) {
-                    console.log(`Can not get model_type from: ${js_model_type}`);
-                    continue;
-                }
-
-                //only handle current sub-tab
-                if (model_type != active_extra_tab_type) {
-                    continue;
-                }
-
-                extra_network_node = getModelCardsEl(tab_prefix, js_model_type);
-                if (!extra_network_node) {
-                    continue;
-                }
-
-                // get all card nodes
-                cards = extra_network_node.querySelectorAll(".card");
-                for (const card of cards) {
-                    // don't let an issue with a single card kill functionality for following cards
-                    try {
-                        processSingleCard(active_tab_type, active_extra_tab_type, card);
-                    } catch(err) {
-                        console.log(err);
-                    }
-                }
-            }
-        }
+        previousHidden = hidden;
+        previousDisplay = display;
+        app.querySelectorAll(cardSelector).forEach(card => installCardActions(card, rebuild));
     }
 
-    //add refresh button to extra network's toolbar
-    function bindExtraTabRefreshButtons() {
-        for (const prefix of tab_prefix_list) {
-            const extra_tab = getExtraTabs(prefix);
-            if (!extra_tab) {
-                continue;
-            }
-            let headers = extra_tab.querySelectorAll(':scope > .tab-wrapper [role="tablist"] > button, :scope > .tab-nav > button');
-            if (!headers.length && extra_tab.firstChild) {
-                headers = extra_tab.firstChild.children || [];
-            }
-
-            for (const header of headers) {
-                if (header.dataset.chRefreshBound) {
-                    continue;
+    applyCardSettings();
+    if (typeof onOptionsChanged === "function") onOptionsChanged(applyCardSettings);
+    if (typeof onElementMounted === "function") {
+        // Gradio can mount a tab late or replace its cards after any refresh.
+        onElementMounted(cardSelector, card => installCardActions(card));
+    } else {
+        // Older hosts have no mount callback. Observe added cards once per app.
+        const observer = new MutationObserver(records => {
+            for (const record of records) {
+                for (const node of record.addedNodes) {
+                    if (node.nodeType !== 1) continue;
+                    if (node.matches(cardSelector)) installCardActions(node);
+                    node.querySelectorAll(cardSelector).forEach(card => installCardActions(card));
                 }
-                header.dataset.chRefreshBound = "1";
-                const model_type = header.textContent.trim().replace(" ", "_").toLowerCase();
-
-                let extraNetworksClick = () => {
-                    waitForExtraTabs(prefix, [model_type]);
-                    header.removeEventListener("click", extraNetworksClick);
-                };
-
-                header.addEventListener("click", extraNetworksClick);
             }
-        }
-    }
-
-    bindExtraTabRefreshButtons();
-    if (typeof onUiTabChange === "function") {
-        onUiTabChange(() => {
-            bindExtraTabRefreshButtons();
-            update_card_for_civitai();
         });
+        observer.observe(app, {subtree: true, childList: true});
     }
-
-    //run it once
-    update_card_for_civitai();
-
-});})();
+});
+})();

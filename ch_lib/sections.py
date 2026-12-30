@@ -11,6 +11,7 @@ from . import duplicate_check
 from . import util
 
 model_types = list(model.folders.keys())
+BRIDGE_VISIBILITY = "hidden" if util.newer_version(getattr(gr, "__version__", "0"), "6.0.0", allow_equal=True) else False
 
 def scan_models_section():
     """ Scan Models Section """
@@ -1095,7 +1096,7 @@ def scan_for_duplicates_section():
         outputs=scan_dup_model_log_md
     )
 
-def check_new_versions_section(js_msg_txtbox):
+def check_new_versions_section():
     """ Check models' new version section """
 
     with gr.Column():
@@ -1130,9 +1131,14 @@ def check_new_versions_section(js_msg_txtbox):
         outputs=check_models_new_version_log_md
     )
 
+    # Version downloads originate in this tab. Keep their requests separate
+    # from the shared card actions on the generation tabs.
+    js_msg_txtbox = gr.Textbox(
+        value="", visible=BRIDGE_VISIBILITY, elem_id="ch_js_version_msg_txtbox"
+    )
     js_dl_model_new_version_btn = gr.Button(
         value="Download Model's new version",
-        visible=False,
+        visible=BRIDGE_VISIBILITY,
         elem_id="ch_js_dl_model_new_version_btn"
     )
 
