@@ -68,6 +68,19 @@ class DownloadDirectoryTests(CivitaiHelperBaseTest):
             "Skip", None, True, True, True, directory_id=key
         ))[-1]
 
+    def test_file_checkboxes_have_distinct_names_and_only_model_is_mandatory(self):
+        import gradio as gr
+        from ch_lib import sections
+
+        with gr.Blocks(analytics_enabled=False) as demo:
+            sections.download_section()
+        download = next(event for event in demo.fns.values()
+                        if getattr(event.fn, "__name__", "") == "download_selected")
+        toggles = [c for c in download.inputs if "ch-file-toggle" in (getattr(c, "elem_classes", None) or [])]
+        self.assertEqual([c.label for c in toggles], ["Include Model", "Include Config", "Include VAE"])
+        self.assertEqual([c.interactive for c in toggles], [False, True, True])
+        self.assertTrue(all(c.value for c in toggles))
+
     def test_single_directory_changes_subfolders_and_writes_only_selected_destination(self):
         ui = self.callbacks()
         state, _, kind, roots, folders, versions, _ = ui["get_model_info_by_url"]("777", None, "/")

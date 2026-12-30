@@ -572,7 +572,8 @@ def download_section():
 
                         with gr.Column(scale=0, min_width=24, elem_classes="flex-center") as ckb_column:
                             elems["ckb"] = filetype_ckb = gr.Checkbox(
-                                label="",
+                                label=f"Include {filetype}",
+                                elem_classes="ch-file-toggle",
                                 value=True,
                                 min_width=0,
                                 interactive=(not filetype == "Model")
