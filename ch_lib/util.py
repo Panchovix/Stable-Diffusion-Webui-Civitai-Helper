@@ -7,6 +7,7 @@ import io
 import re
 import stat
 import hashlib
+import json
 import textwrap
 import time
 import gradio as gr
@@ -203,19 +204,21 @@ def sha256_from_cache(filename: str, model_type: str = "lora", use_addnet_hash: 
     except OSError:
         return None
 
+    entry = _hash_cache_entry(filename, model_type, use_addnet_hash, st)
+    return entry["sha256"] if entry else None
+
+
+def _hash_cache_entry(filename, model_type, use_addnet_hash, st):
     canon = canonical_file_path(filename)
     mode = "addnet" if use_addnet_hash else "sha256"
     cache_key = get_name(filename, model_type, use_addnet_hash=use_addnet_hash)
 
     try:
         sha256_hashes = sha256_cache.cache("hashes-addnet" if use_addnet_hash else "hashes")
+        cached_entry = sha256_hashes.get(cache_key)
     except Exception:
         return None
 
-    if sha256_hashes is None or not hasattr(sha256_hashes, "get"):
-        return None
-
-    cached_entry = sha256_hashes.get(cache_key)
     if not isinstance(cached_entry, dict):
         return None
 
@@ -234,10 +237,29 @@ def sha256_from_cache(filename: str, model_type: str = "lora", use_addnet_hash: 
         and cached_size == st.st_size
         and isinstance(cached_mtime_ns, int)
         and cached_mtime_ns == st.st_mtime_ns
+        and ("file_version" not in cached_entry or cached_entry["file_version"] == list(_file_version(st)))
     ):
-        return cached_sha256
+        return cached_entry
 
     return None
+
+
+def _store_hash(filename, model_type, st, digest, use_addnet_hash, **extra):
+    cache_key = get_name(filename, model_type, use_addnet_hash=use_addnet_hash)
+    hashes = sha256_cache.cache("hashes-addnet" if use_addnet_hash else "hashes")
+    if hashes is not None and hasattr(hashes, "__setitem__"):
+        hashes[cache_key] = {
+            "path": canonical_file_path(filename),
+            "mode": "addnet" if use_addnet_hash else "sha256",
+            "size": st.st_size,
+            "mtime": st.st_mtime,
+            "mtime_ns": st.st_mtime_ns,
+            "file_version": list(_file_version(st)),
+            "sha256": digest,
+            **extra,
+        }
+        return True
+    return False
 
 
 def gen_file_sha256(filename: str, model_type: str = "lora", use_addnet_hash: bool = False, use_cache: bool = True):
@@ -271,27 +293,124 @@ def gen_file_sha256(filename: str, model_type: str = "lora", use_addnet_hash: bo
 
     try:
         st_after = os.stat(filename)
-        if (
-            sha256_value
-            and st_after.st_size == st_before.st_size
-            and st_after.st_mtime_ns == st_before.st_mtime_ns
-        ):
-            cache_key = get_name(filename, model_type, use_addnet_hash=use_addnet_hash)
-            sha256_hashes = sha256_cache.cache("hashes-addnet" if use_addnet_hash else "hashes")
-            if sha256_hashes is not None and hasattr(sha256_hashes, "__setitem__"):
-                sha256_hashes[cache_key] = {
-                    "path": canonical_file_path(filename),
-                    "mode": "addnet" if use_addnet_hash else "sha256",
-                    "size": st_after.st_size,
-                    "mtime": st_after.st_mtime,
-                    "mtime_ns": st_after.st_mtime_ns,
-                    "sha256": sha256_value,
-                }
+        if sha256_value and _file_version(st_after) == _file_version(st_before):
+            if _store_hash(filename, model_type, st_after, sha256_value, use_addnet_hash):
                 sha256_cache.dump_cache()
     except Exception as exc:
         printD(f"Skipping hash cache write for {filename}: {exc}")
 
     yield sha256_value
+
+
+def supports_autov3(filename: str) -> bool:
+    return os.path.splitext(filename)[1].lower() in (".safetensors", ".sft")
+
+
+def _file_version(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _read_scan_header(model_file, size, full):
+    """Consume the header once, feeding the full hash even on invalid input."""
+    prefix = model_file.read(8)
+    full.update(prefix)
+    length = int.from_bytes(prefix, "little")
+    if len(prefix) != 8 or not (2 <= length <= 100_000_000 and 8 + length < size):
+        return None
+
+    header = model_file.read(length)
+    full.update(header)
+    if len(header) != length or not header.startswith(b"{"):
+        return None
+    try:
+        parsed = json.loads(header)
+        return parsed if isinstance(parsed, dict) else None
+    except (ValueError, RecursionError):
+        return None
+
+
+def gen_scan_hashes(filename: str, model_type: str = "lora", use_cache: bool = True, *, metadata_out=None):
+    """Yield progress, then lookup hashes or None. Only a fresh SafeTensors read populates metadata_out."""
+    try:
+        before = os.stat(filename)
+        version = _file_version(before)
+        if not supports_autov3(filename):
+            digest = None
+            for item in gen_file_sha256(filename, model_type=model_type, use_cache=use_cache):
+                if isinstance(item, tuple):
+                    yield item
+                else:
+                    digest = item
+            if not is_valid_sha256(digest) or _file_version(os.stat(filename)) != version:
+                yield None
+            else:
+                yield {"SHA256": digest.strip().lower()}
+            return
+
+        cached = {}
+        if use_cache:
+            entry = _hash_cache_entry(filename, model_type, False, before)
+            digest = entry["sha256"] if entry else None
+            if is_valid_sha256(digest):
+                cached["SHA256"] = digest.strip().lower()
+                # Older AddNet entries may actually contain the full-file fallback.
+                entry = _hash_cache_entry(filename, model_type, True, before)
+                if (
+                    entry and entry.get("scan_sha256") == cached["SHA256"]
+                    and is_valid_sha256(entry["sha256"])
+                    and entry["sha256"].strip().lower() != cached["SHA256"]
+                ):
+                    cached["AutoV3"] = entry["sha256"].strip().lower()[:12]
+        if "AutoV3" in cached or is_hashing_disabled():
+            yield (cached or None) if _file_version(os.stat(filename)) == version else None
+            return
+
+        with open(filename, "rb") as model_file:
+            if _file_version(os.fstat(model_file.fileno())) != version:
+                yield None
+                return
+            full = hashlib.sha256()
+            header = _read_scan_header(model_file, before.st_size, full)
+            payload = hashlib.sha256() if header is not None else None
+            metadata = header.get("__metadata__") if header else None
+            tags = metadata.get("ss_tag_frequency") if isinstance(metadata, dict) else None
+            del header, metadata
+            pos = model_file.tell()
+            for block in read_chunks(model_file, size=1 << 20):
+                full.update(block)
+                if payload is not None:
+                    payload.update(block)
+                pos += len(block)
+                yield (min(1.0, pos / max(1, before.st_size)), f"hashing model {filename}")
+            after = os.fstat(model_file.fileno())
+
+        if (pos != before.st_size or _file_version(after) != version
+                or _file_version(os.stat(filename)) != version):
+            printD(f"Model changed while hashing: {filename}")
+            yield None
+            return
+    except OSError as exc:
+        printD(f"Cannot hash model {filename}: {exc}")
+        yield None
+        return
+
+    digest = full.hexdigest()
+    addnet = payload.hexdigest() if payload is not None else None
+    try:
+        _store_hash(filename, model_type, before, digest, False)
+        if addnet:
+            _store_hash(filename, model_type, before, addnet, True, scan_sha256=digest)
+        sha256_cache.dump_cache()
+    except Exception as exc:
+        printD(f"Skipping hash cache write for {filename}: {exc}")
+
+    if metadata_out is not None:
+        metadata_out["ss_tag_frequency"] = tags
+    hashes = {"SHA256": digest}
+    if addnet:
+        hashes["AutoV3"] = addnet[:12]
+    yield hashes
+
 
 def calculate_sha256(model_file, use_addnet_hash=False):
     """ calculate the sha256 hash for a model file """

@@ -451,15 +451,29 @@ def _outdated(data, compat_version):
         return False
 
 
-def metadata_needed(info_file, sd15_file, refetch_old, retry_not_found=False):
+def _checked_autov3(info):
+    block = _helper_block(info)
+    attempts = block.get("lookup_attempts")
+    if isinstance(attempts, list):
+        return "AutoV3" in attempts or block.get("autov3_unavailable") is True
+    # The previous AutoV3-only setting recorded the hash in the placeholder.
+    for item in info.get("files") or ():
+        hashes = item.get("hashes") if isinstance(item, dict) else None
+        if isinstance(hashes, dict) and re.fullmatch(r"[0-9a-fA-F]{12}", str(hashes.get("AutoV3", ""))):
+            return True
+    return False
+
+
+def metadata_needed(info_file, sd15_file, refetch_old, retry_not_found=False, *, allow_autov3=False):
     info = _read_metadata(info_file)
     if info is _MISSING:
         return True
     if info is None:
         raise ValueError("Invalid or unreadable Civitai metadata")
     if is_metadata_skeleton(info):
-        # A confirmed miss also covers the companion WebUI placeholder.
-        return retry_not_found or info.get("lookup_status") != "not_found"
+        # An old SHA-only 404 is incomplete under the new lookup policy.
+        return (retry_not_found or info.get("lookup_status") != "not_found"
+                or (allow_autov3 and not _checked_autov3(info)))
     if refetch_old and _outdated(info, util.COMPAT_VERSION_CIVITAI):
         return True
     if info.get("parent_metadata_missing") is True:
@@ -561,7 +575,7 @@ def write_info(data, path, info_type):
         raise
 
 
-def process_model_info(model_path, model_info, model_type="ckp", refetch_old=False):
+def process_model_info(model_path, model_info, model_type="ckp", refetch_old=False, *, lookup=None):
     """
     Write model info to file
 
@@ -587,6 +601,9 @@ def process_model_info(model_path, model_info, model_type="ckp", refetch_old=Fal
         return
     if existing_info is not _MISSING and is_metadata_skeleton(model_info):
         if is_metadata_skeleton(existing_info) and model_info.get("lookup_status") == "not_found":
+            if lookup:
+                # Preserve user fields and record both attempts even when neither matched.
+                existing_info.setdefault("extensions", {}).setdefault(util.SHORT_NAME, {}).update(lookup)
             write_info({**existing_info, "lookup_status": "not_found"}, info_file, "civitai")
         return
     if existing_info is not _MISSING:
@@ -615,12 +632,18 @@ def process_model_info(model_path, model_info, model_type="ckp", refetch_old=Fal
         version_description = util.trim_html(version_description)
     model_info["description"] = version_description
 
-    # Create extension versioning information so that users
-    # can replace stale info files without newer entries.
+    # Keep local lookup provenance separate from Civitai's remote file hashes.
+    # Rebuilding a missing WebUI sidecar also retains the original match method.
+    previous = _helper_block(model_info)
     model_info["extensions"] = util.create_extension_block(
-        model_info.get("extensions", None),
-        model_info.get("skeleton_file", False)
+        model_info.get("extensions"), model_info.get("skeleton_file", False)
     )
+    if lookup:
+        _helper_block(model_info).update(lookup)
+    elif "lookup_attempts" in previous:
+        for key in ("lookup_method", "lookup_attempts", "local_sha256", "local_autov3", "autov3_unavailable"):
+            if key in previous:
+                _helper_block(model_info)[key] = previous[key]
 
     # Download preview images locally, for other extensions to display without
     # depending on civitai being up, or an internet connection at all.
@@ -683,6 +706,8 @@ def process_model_info(model_path, model_info, model_type="ckp", refetch_old=Fal
         recovered = dict(existing_info)
         recovered.pop("parent_metadata_missing", None)
         recovered.pop("parent_metadata_error", None)
+        if lookup:
+            recovered.setdefault("extensions", {}).setdefault(util.SHORT_NAME, {}).update(lookup)
         if "creator" in model_info and existing_info.get("creator") in (None, "", "{}", {}):
             recovered["creator"] = model_info["creator"]
         recovered["model"] = {**parent, **{k: v for k, v in existing_info["model"].items() if v not in (None, "")}}
@@ -783,10 +808,7 @@ def process_sd15_info(sd15_file, model_info, parent, model_type, refetch_old, we
     if model_type in ["lora", "lycoris"]:
         sd_data["preferred weight"] = 0
 
-    sd_data["extensions"] = util.create_extension_block(
-        model_info.get("extensions", None),
-        model_info.get("skeleton_file", False)
-    )
+    sd_data["extensions"] = model_info["extensions"]
 
     if _helper_block(webui):
         if not is_metadata_skeleton(model_info):

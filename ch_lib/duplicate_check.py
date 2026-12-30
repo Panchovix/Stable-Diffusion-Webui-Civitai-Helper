@@ -187,6 +187,10 @@ def parse_metadata(model_folder, root, filename, suffix, model_type, cached_hash
             yield None
             return
 
+    # AutoV3 excludes the header. Only a local full-file hash (or its
+    # revalidated cache entry) can identify a byte-for-byte duplicate.
+    if model._helper_block(model_info).get("lookup_method") == "AutoV3":
+        model_file = None
     for result in get_hash(model_path, model_file, model_type, cached_hash):
         yield result
     sha256 = result if util.is_valid_sha256(result) else None
@@ -217,7 +221,7 @@ def get_hash(model_path, model_file, model_type, cached_hash):
     """
 
     sha256 = None
-    if cached_hash:
+    if cached_hash and model_file is not None:
         try:
             raw_cached = model_file["hashes"]["SHA256"]
             if util.is_valid_sha256(raw_cached):

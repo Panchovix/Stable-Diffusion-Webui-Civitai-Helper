@@ -235,13 +235,12 @@ def on_ui_settings():
         )
     )
     shared.opts.add_option(
-        "ch_autov3",
+        "ch_autov3_fallback",
         shared.OptionInfo(
-            False,
+            True,
             (
-                "Use autoV3 hash when scanning for Civitai metadata. This skips the "
-                "model header, allowing the model data to be found if it changed by "
-                "another tool, such as SwarmUI"
+                "Try AutoV3 if Civitai finds no SHA256 match for a SafeTensors file. "
+                "AutoV3 ignores the header and can match more than one model version."
             ),
             gr.Checkbox,
             {"interactive": True},

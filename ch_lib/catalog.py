@@ -639,11 +639,12 @@ def _entry_matches_hash(
     expected_hash: str,
     *,
     use_cache: bool,
+    full_sha256_only: bool = False,
     snapshot_out: list[FileIdentitySnapshot] | None = None,
 ) -> bool:
     """Verify whether `entry` matches `expected_hash` (full SHA256, AutoV2 prefix, or AutoV3/addnet hash)."""
     target = expected_hash.strip().lower()
-    if not target:
+    if not target or (full_sha256_only and not util.is_valid_sha256(target)):
         return False
 
     full_snaps: list[FileIdentitySnapshot] = []
@@ -661,6 +662,9 @@ def _entry_matches_hash(
             if snapshot_out is not None and full_snaps:
                 snapshot_out.append(full_snaps[-1])
             return True
+
+    if full_sha256_only:
+        return False
 
     _, ext = os.path.splitext(entry.path)
     if ext.lower() in (".safetensors", ".sft"):
@@ -694,7 +698,7 @@ def _extract_sidecar_recorded_sha256(entry: CatalogEntry) -> str | None:
         info = model.load_model_info(info_path)
     except Exception:
         return None
-    if not isinstance(info, dict):
+    if not isinstance(info, dict) or model._helper_block(info).get("lookup_method") == "AutoV3":
         return None
     files = info.get("files")
     if not isinstance(files, list):
@@ -1210,6 +1214,7 @@ def resolve_model(
                 cand,
                 effective_hash,
                 use_cache=not revalidate_disk,
+                full_sha256_only=parsed.is_duplicate_ref,
                 snapshot_out=snaps if revalidate_disk else None,
             ):
                 verified.append(cand)

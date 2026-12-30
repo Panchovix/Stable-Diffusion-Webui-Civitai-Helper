@@ -66,7 +66,7 @@ This extension need to get extra network's cards id. Which is added since **2023
 
 ## Scanning Models
 
-Open **Civitai Helper**, select the model types, and click **Scan** to look up local files by hash. Use **Download Model** to download weights. In reForge, select **ckp** for checkpoints. Enabling **Settings → Diffusion models → List diffusion models as checkpoints** also includes diffusion models in the default and additional directories.
+Open **Civitai Helper**, select the model types, and click **Scan** to look up local files by hash. For SafeTensors, [AutoV3 fallback](#sha256-and-autov3) is enabled by default. Use **Download Model** to download weights. In reForge, select **ckp** for checkpoints. Enabling **Settings → Diffusion models → List diffusion models as checkpoints** also includes diffusion models in the default and additional directories.
 
 Scan keeps the Civitai response in `model.civitai.info` and, when enabled, writes editor fields to `model.json`. Existing cover images take priority. When a scan changes metadata or previews, compatible reForge versions update the cards automatically. On older hosts, use **Refresh** in Extra Networks.
 
@@ -77,7 +77,7 @@ Scan keeps the Civitai response in `model.civitai.info` and, when enabled, write
 | Not found | Civitai returned 404 for the file hash. A local placeholder is kept. Enable **Retry models previously not found on Civitai** to look these up again. |
 | Filtered | Check the preview rating limit under **Settings → Civitai Helper**. The model can have usable metadata even when no image passes the filter. |
 
-A normal scan retries incomplete placeholders left by older versions. **Replace Old Metadata Formats** is a separate migration option. It is unnecessary for retrying failed lookups. **Move models into category folders** leaves files with companion metadata or artwork in place so they stay together.
+A normal scan retries incomplete placeholders left by older versions. This includes previous SHA256 misses for SafeTensors files that have never been checked using AutoV3. After both methods return 404, further retries require the checkbox above. **Replace Old Metadata Formats** is a separate migration option. It is unnecessary for retrying failed lookups. **Move models into category folders** leaves files with companion metadata or artwork in place so they stay together.
 
 In reForge, hover over a card to see the description. The editor displays imported HTML as readable text with paragraph breaks, lists and links. Saving a different field preserves the original description.
 
@@ -180,17 +180,13 @@ When you click the button "Use prompt from preview image", it does not use the p
 
 On civitai, a model's preview images may not has prompt. This extension will check this model's all civitai preview images' information and use the first one has prompt in it.
 
-## SHA256
-To create a file SHA256, it need to read the whole file to generate a hash code. It gonna be slow for large files.
+## SHA256 and AutoV3
 
-Also, extension uses Memory Optimized SHA256, which won't stuck your system and works with colab.
+Scan always looks up the full file SHA256 first. Editing the metadata header of a SafeTensors file can change that hash even if all weights are unchanged. For `.safetensors` and `.sft` files, Scan calculates both the full SHA256 and the hash of the tensor data in one sequential pass. It caches both digests. Only a 404 on the full hash lookup triggers a second lookup with AutoV3, the first 12 hexadecimal characters of the tensor data hash. Authentication failures, rate limits, timeouts and a missing parent model never trigger this fallback.
 
-There are 2 cases this hash code can not find the model on civitai:
-* Some old models, which do not have SHA256 code on civitai.
-* The model's owner changed file on civitai, but does not change version name and description. So, the file on civitai is actually not the one on your manchine.
+**Review AutoV3 matches.** Different Civitai publications can contain the same tensor data. The report names the files and provides version links for review. Scan leaves these models in their original folders even if category sorting is enabled. Duplicate checks still use the full local file hash.
 
-In these cases, you can always link a model to civitai by filling its URL in this extension.
-
+For new matches, `extensions.sd_civitai_helper.lookup_method` in the `.civitai.info` file records `SHA256` or `AutoV3`. The same block contains `lookup_attempts`, `local_sha256` and, when available, `local_autov3`. Hashes from the remote publication stay separate. Successful existing links are kept.
 
 ## Settings
 While many options are provided in the Civitai Helper's extension tab, a dedicated settings section can be found in WebUI's Setting's tab. Here you will find a variety of options that are either not available in the Civitai Helper tab or that can be set here so that they do not reset when you reload the page. For example, you can hide buttons added by the extension that you do not use, enable always showing buttons to make functionality more touch-screen friendly, or choose to download the highest resolution versions of preview images available.
@@ -205,8 +201,8 @@ You may set a proxy for the extension to use and then all requests to civitai wi
 
 For some sock5 proxies, you may need to enter it in the form "socks5h://xxxxx".
 
-### Choosing a Hashing function
-For the longest time, this extension used its own code for performing Hashng, or fingerprinting, of model files. While this worked fine, and was quite good, this implementation had a finicky history with colabs and lacked some useful features like saving generated hashes so that future scans wouldn't need to re-hash the file. While the old implementation is still available through this setting, currently the default setting is to simply let WebUI handle that functionality and benefit from the exceptional development happening over there.
+### AutoV3 fallback
+In **Settings → Civitai Helper**, uncheck **Try AutoV3 if Civitai finds no SHA256 match** to require full file matches. This setting replaces the previous AutoV3-only switch. Both old settings now start with a full SHA256 lookup.
 
 ### Lycoris Models
 By default, models known as "Lycoris" are saved to their own directory, but you can also choose to instead download them to the Lora directory instead. For most end-user purposes, LyCoris models are functionally the same as Loras, so this may be benefical if you simply want everything in one place. However, some extensions previously required LyCoris models to have their own directory, so the default will continue to be to keep them in separate directories for compatibility reasons.

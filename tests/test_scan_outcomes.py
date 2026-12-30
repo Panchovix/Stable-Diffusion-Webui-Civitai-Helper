@@ -198,15 +198,17 @@ class ScanTests(CivitaiHelperBaseTest):
         self.assertEqual(end.exception.value, {"lora", "moved_loras"})
         self.assertEqual((self.file.parent / "character" / self.preview.name).read_bytes(), self.png)
 
-    def test_existing_preview_even_if_offline_and_autov3_miss_has_no_stale_full_hash(self):
+    def test_existing_preview_and_legacy_autov3_flag_on_non_safetensors(self):
         from modules import shared
 
         self.preview.write_bytes(b"user file")
         report, _ = self.scan(requests.ConnectionError("offline"))
         self.assertIn("1 existing", report)
         shared.opts.data["ch_autov3"] = True
-        report, _ = self.scan(response(404))
+        report, calls = self.scan(response(404))
         hashes = json.loads(self.info.read_text())["files"][0]["hashes"]
-        self.assertEqual(list(hashes), ["AutoV3"])
-        self.assertEqual(len(hashes["AutoV3"]), 12)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("AutoV3", hashes)
+        self.assertEqual(len(hashes["SHA256"]), 64)
+        self.assertTrue(calls[0].args[0].endswith(hashes["SHA256"]))
         self.assertEqual(self.preview.read_bytes(), b"user file")

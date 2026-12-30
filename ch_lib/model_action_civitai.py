@@ -3,6 +3,8 @@ handle msg between js and python side
 """
 from collections import Counter
 from dataclasses import dataclass
+import html
+import json
 import os
 import time
 import re
@@ -60,6 +62,8 @@ class ScanResult:
     preview: str = "unavailable"
     preview_issue: str = ""
     changed: bool = False
+    lookup_method: str = ""
+    version_url: str = ""
 
 
 def _sidecars(filepath):
@@ -80,38 +84,67 @@ def scan_single_model(filepath, model_type, refetch_old, organize_models, delay,
     if result is None:
         result = ScanResult(filepath)
     info_file, sd15_file = model.get_model_info_paths(filepath)
-    if not model.metadata_needed(info_file, sd15_file, refetch_old, retry_not_found):
+    allow_autov3 = util.supports_autov3(filepath) and util.get_opts("ch_autov3_fallback") is not False
+    if not model.metadata_needed(
+        info_file, sd15_file, refetch_old, retry_not_found,
+        allow_autov3=allow_autov3 and not util.is_hashing_disabled(),
+    ):
         yield True
         return
 
     # A good local version is enough to rebuild a missing WebUI companion.
     model_info = model.metadata_to_reuse(info_file, refetch_old)
+    lookup = None
     if model_info is None:
         yield f"Looking up {os.path.basename(filepath)}"
-        auto_v3 = util.get_opts("ch_autov3")
-        digest = None
-        for chunk in util.gen_file_sha256(filepath, model_type=model_type, use_addnet_hash=auto_v3):
+        header = {}
+        hashes = None
+        for chunk in util.gen_scan_hashes(filepath, model_type=model_type, metadata_out=header):
             if isinstance(chunk, tuple):
                 yield chunk
             else:
-                digest = chunk
-        if not digest:
+                hashes = chunk
+        if not hashes:
             result.metadata, result.issue = "failed", "Hash unavailable"
             yield False
             return
 
-        yield "Requesting model information from Civitai"
-        lookup_hash = digest[:12] if auto_v3 else digest
-        try:
-            with downloader.request_policy(max_retries=1, max_total_backoff=6, timeout=15):
-                model_info = civitai.get_model_info_by_hash(lookup_hash)
-        finally:
-            time.sleep(delay)
-        if model_info is None:
-            raise downloader.RequestError("Invalid API response")
+        attempts = []
+        lookup = {"lookup_attempts": attempts, "local_sha256": hashes["SHA256"]}
+        if "AutoV3" in hashes:
+            lookup["local_autov3"] = hashes["AutoV3"]
+        elif allow_autov3 and not util.is_hashing_disabled():
+            lookup["autov3_unavailable"] = True
+
+        for method in ("SHA256", "AutoV3"):
+            if method == "AutoV3" and not (allow_autov3 and method in hashes):
+                break
+            yield f"Requesting model information from Civitai by {method}"
+            attempts.append(method)
+            try:
+                with downloader.request_policy(max_retries=1, max_total_backoff=6, timeout=15):
+                    model_info = civitai.get_model_info_by_hash(hashes[method])
+            finally:
+                time.sleep(delay)
+            # Only the version-by-hash endpoint's explicit 404 returns {}.
+            # Timeouts, auth errors and rate limits must never trigger a fallback.
+            if model_info == {}:
+                continue
+            if not model_info:
+                raise downloader.RequestError("Invalid API response")
+            lookup["lookup_method"] = method
+            result.lookup_method = method
+            if method == "AutoV3":
+                model_id, version_id = str(model_info.get("modelId")), str(model_info.get("id"))
+                if re.fullmatch(r"[0-9]+", model_id) and re.fullmatch(r"[0-9]+", version_id):
+                    result.version_url = f'{civitai.URLS["modelPage"]}{model_id}?modelVersionId={version_id}'
+            util.printD(f"{filepath}: matched Civitai version {model_info.get('id')} by {method}")
+            break
+
         if not model_info:
-            # Only an explicit hash lookup 404 creates a persistent local fallback.
-            model_info = dummy_model_info(filepath, lookup_hash, model_type)
+            model_info = dummy_model_info(filepath, hashes["SHA256"], model_type, header=header)
+            if "AutoV3" in hashes:
+                model_info["files"][0]["hashes"]["AutoV3"] = hashes["AutoV3"]
             model_info["lookup_status"] = "not_found"
             result.metadata = "not found"
         elif model_info.get("parent_metadata_missing"):
@@ -119,7 +152,9 @@ def scan_single_model(filepath, model_type, refetch_old, organize_models, delay,
             result.issue = model_info.pop("parent_metadata_error", "Missing parent metadata")
             result.stop = model_info.pop("parent_rate_limited", False)
 
-        if organize_models and model_type in ("lora", "lycoris") and model_info.get("modelId"):
+        # Do not relocate a user's file based on an ambiguous tensor-only match.
+        if (organize_models and result.lookup_method == "SHA256"
+                and model_type in ("lora", "lycoris") and model_info.get("modelId")):
             moved = civitai.move_model_to_subfolder(filepath, model_info, preserve_companions=True)
             if moved and moved != filepath:
                 result.path = moved
@@ -128,7 +163,7 @@ def scan_single_model(filepath, model_type, refetch_old, organize_models, delay,
     before = _sidecars(result.path)
     try:
         with downloader.request_policy(max_retries=1, max_total_backoff=6, timeout=15):
-            model.process_model_info(result.path, model_info, model_type, refetch_old=refetch_old)
+            model.process_model_info(result.path, model_info, model_type, refetch_old=refetch_old, lookup=lookup)
     finally:
         result.changed |= before != _sidecars(result.path)
     if result.metadata == "skipped" and result.changed:
@@ -175,13 +210,25 @@ def _scan_entry(result, model_type, refetch_old, organize_models, retry_not_foun
         result.changed = True
 
 
-def _summary(total, metadata, previews, issues, folder_errors):
+def _summary(total, metadata, previews, issues, folder_errors, matches, review):
     processed = sum(metadata.values())
     lines = [
         f"**Processed {processed} of {total} models.**",
         "Metadata · " + " · ".join(f"{metadata[k]} {k}" for k in ("updated", "skipped", "not found", "partial", "failed")),
         "Previews · " + " · ".join(f"{previews[k]} {k}" for k in ("downloaded", "existing", "filtered", "unavailable", "failed")),
     ]
+    if matches:
+        lines.append(f"Matches · {matches['SHA256']} SHA256 · {matches['AutoV3']} AutoV3 only")
+    if review:
+        lines.append("**Review AutoV3 matches.** Different Civitai versions can share the same tensor data.")
+        items = []
+        for name, url in review:
+            label = html.escape(name.replace("`", "'").replace("\n", " ").replace("\r", " "))
+            link = f" [Check version]({url})" if url else ""
+            items.append(f"* `{label}`{link}")
+        if matches["AutoV3"] > len(items):
+            items.append(f'* See the console for {matches["AutoV3"] - len(items)} more.')
+        lines.append("\n".join(items))
     if folder_errors:
         lines.append(f"Some folders could not be fully scanned ({folder_errors}). Check the console for paths.")
     if issues:
@@ -222,7 +269,8 @@ def scan_model(scan_model_types, refetch_old, organize_models=False, progress=gr
                     models.append((filepath, model_type))
 
     changed = set()
-    metadata, previews, issues = Counter(), Counter(), Counter()
+    metadata, previews, issues, matches = Counter(), Counter(), Counter(), Counter()
+    review = []
     for index, (filepath, model_type) in enumerate(models):
         tracker = (index, len(models))
         progress(tracker, desc="Scanning...", unit="models")
@@ -238,6 +286,12 @@ def scan_model(scan_model_types, refetch_old, organize_models=False, progress=gr
             changed.add("moved_loras")
         if result.changed:
             changed.add(model_type)
+        if result.lookup_method:
+            matches[result.lookup_method] += 1
+            if result.lookup_method == "AutoV3":
+                util.printD(f"Warning: AutoV3-only match for {filepath}. Verify the linked version.")
+                if len(review) < 5:
+                    review.append((os.path.basename(filepath), result.version_url))
         metadata[result.metadata] += 1
         previews[result.preview] += 1
         for issue in (result.issue, result.preview_issue):
@@ -247,13 +301,13 @@ def scan_model(scan_model_types, refetch_old, organize_models=False, progress=gr
         if result.stop:
             break
 
-    summary = _summary(len(models), metadata, previews, issues, len(set(folder_errors)))
+    summary = _summary(len(models), metadata, previews, issues, len(set(folder_errors)), matches, review)
     util.printD(summary)
     yield summary
     return changed
 
 
-def dummy_model_info(path, sha256_hash, model_type):
+def dummy_model_info(path, sha256_hash, model_type, *, header=None):
     """
     Fills model metadata with information we can get locally.
     """
@@ -288,13 +342,19 @@ def dummy_model_info(path, sha256_hash, model_type):
         return model_info
 
     try:
-        read_metadata = sd_models.read_metadata_from_safetensors(path)
+        read_metadata = header if header else sd_models.read_metadata_from_safetensors(path)
     except (AssertionError, ValueError, OSError):
         # model is not a readable safetensors file. This is fine,
         # it just doesn't have metadata we can read
         return model_info
 
     tag_frequency = read_metadata.get("ss_tag_frequency", {})
+
+    if isinstance(tag_frequency, str) and tag_frequency.startswith("{"):
+        try:
+            tag_frequency = json.loads(tag_frequency)
+        except ValueError:
+            pass
 
     prefix_re = re.compile(r"^\d+_")
 
